@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
-const env = { ...process.env, NO_COLOR: "1", KEEL_NO_UPDATE_CHECK: "1" };
+const { FORCE_COLOR: _force, ...parentEnv } = process.env; // the test runner sets FORCE_COLOR; NO_COLOR would clash with it
+const env = { ...parentEnv, NO_COLOR: "1", KEEL_NO_UPDATE_CHECK: "1" };
 const keel = (cwd, ...args) => spawnSync(process.execPath, [CLI, ...args], { cwd, env, encoding: "utf8" });
 
 function repo() {
