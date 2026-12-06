@@ -8,7 +8,7 @@ allowed-tools: Bash(keel:*), Bash(command -v keel), Bash(tail:*), Bash(cat:*), R
 
 Plan the feature in `$ARGUMENTS` with the Keel CLI, in the current repo.
 
-If `keel` isn't installed (`command -v keel` prints nothing), tell the user to run `npm i -g keel-cli` and stop.
+If `keel` isn't installed (`command -v keel` prints nothing), tell the user to run `npm i -g @garimatanejaa/keel` and stop.
 If there is no `keel.config.json` here, run `keel init`, tell the user to check it (MCP servers, test and lint commands), and stop.
 
 1. Run `keel plan $ARGUMENTS` **in the background** (planning takes several minutes). Its output also goes to `.keel/<feature>/run.log`; check that file every 30 seconds or so until it ends or shows a GATE.

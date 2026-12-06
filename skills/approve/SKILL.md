@@ -6,7 +6,7 @@ argument-hint: [feature]
 allowed-tools: Bash(keel approve:*), Bash(command -v keel)
 ---
 
-If `keel` isn't installed (`command -v keel` prints nothing), tell the user to run `npm i -g keel-cli` and stop.
+If `keel` isn't installed (`command -v keel` prints nothing), tell the user to run `npm i -g @garimatanejaa/keel` and stop.
 
 Run `keel approve plan $ARGUMENTS` and repeat its output to the user in a sentence or two.
 If it lists plan files the user edited, mention that the builder will treat `design.md` as the final word.

@@ -4,10 +4,10 @@ import { join } from "node:path";
 import { c, log } from "./log.js";
 
 /**
- * Tells you when a newer keel-cli is on npm. Checks at most once a day, never blocks for
+ * Tells you when a newer @garimatanejaa/keel is on npm. Checks at most once a day, never blocks for
  * more than ~1.5s, and stays quiet when there's no terminal, in CI, or with KEEL_NO_UPDATE_CHECK=1.
  */
-export const PACKAGE = "keel-cli";
+export const PACKAGE = "@garimatanejaa/keel";
 const CACHE = join(homedir(), ".keel-update-check.json");
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -20,7 +20,7 @@ export function newer(latest: string, current: string): boolean {
 
 export async function latestVersion(timeoutMs = 1500): Promise<string | null> {
   try {
-    const res = await fetch(`https://registry.npmjs.org/${PACKAGE}/latest`, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(`https://registry.npmjs.org/${PACKAGE.replace("/", "%2F")}/latest`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return null;
     return ((await res.json()) as { version?: string }).version ?? null;
   } catch {

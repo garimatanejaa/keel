@@ -141,11 +141,11 @@ program
   .description(`update keel to the latest version on npm (${PACKAGE})`)
   .action(async () => {
     const latest = await latestVersion(5000);
-    if (!latest) throw new Error("Couldn't reach npm. Try: npm i -g keel-cli@latest");
+    if (!latest) throw new Error("Couldn't reach npm. Try: npm i -g @garimatanejaa/keel@latest");
     if (!newer(latest, VERSION)) return log.ok(`keel ${VERSION} is the latest.`);
     log.step(`Updating ${VERSION} → ${latest}`);
     const res = spawnSync("npm", ["install", "-g", `${PACKAGE}@latest`], { stdio: "inherit" });
-    if (res.status !== 0) throw new Error("npm install failed. You may need: sudo npm i -g keel-cli@latest");
+    if (res.status !== 0) throw new Error("npm install failed. You may need: sudo npm i -g @garimatanejaa/keel@latest");
     log.ok(`keel ${latest} installed.`);
   });
 

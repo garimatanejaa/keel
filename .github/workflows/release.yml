@@ -34,7 +34,7 @@ jobs:
         run: |
           V=$(node -p 'require("./package.json").version')
           echo "version=$V" >> "$GITHUB_OUTPUT"
-          if [ -n "$(npm view "keel-cli@$V" version 2>/dev/null)" ]; then
+          if [ -n "$(npm view "@garimatanejaa/keel@$V" version 2>/dev/null)" ]; then
             echo "v$V is already on npm: nothing to release."
             echo "new=false" >> "$GITHUB_OUTPUT"
           else

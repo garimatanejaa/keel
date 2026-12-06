@@ -13,7 +13,7 @@ Stage order, the plan gate and budgets live in code, not in a prompt. Agents nev
 ## Install
 
 ```bash
-npm i -g keel-cli
+npm i -g @garimatanejaa/keel
 keel --version
 ```
 
@@ -158,7 +158,7 @@ npm test          # builds, then runs unit + CLI tests (no model calls)
 npm run dev -- plan prd.md
 ```
 
-Releases: see [RELEASING.md](RELEASING.md). Pushing a new version to `main` publishes `keel-cli` to npm.
+Releases: see [RELEASING.md](RELEASING.md). Pushing a new version to `main` publishes `@garimatanejaa/keel` to npm.
 
 ```
 src/cli.ts        commands

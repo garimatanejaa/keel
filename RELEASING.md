@@ -3,7 +3,7 @@
 npm is the single source of truth.
 
 - **npm**: `release.yml` runs on every push to `main`. When `package.json` has a version npm doesn't have yet,
-  it installs, tests, publishes `keel-cli` (trusted publishing, no token) and creates the `v<version>` tag and GitHub release.
+  it installs, tests, publishes `@garimatanejaa/keel` (trusted publishing, no token) and creates the `v<version>` tag and GitHub release.
   Any other push to main releases nothing.
 - **People on the CLI**: `keel update` installs the latest. Keel also prints a one-line notice, at most once a day,
   when a newer version is on npm (off in CI, without a terminal, or with `KEEL_NO_UPDATE_CHECK=1`).
@@ -24,7 +24,7 @@ npm is the single source of truth.
 
 3. Allow this repo's `release.yml` to publish (npm >= 11.15, asks for 2FA):
 
-       npm trust github keel-cli --file release.yml --repo garimatanejaa/keel --allow-publish -y
+       npm trust github @garimatanejaa/keel --file release.yml --repo garimatanejaa/keel --allow-publish -y
 
-   Then on npmjs.com, keel-cli, Settings, Publishing access, choose
+   Then on npmjs.com, @garimatanejaa/keel, Settings, Publishing access, choose
    "Require two-factor authentication and disallow tokens".

@@ -6,7 +6,7 @@ argument-hint: [feature]
 allowed-tools: Bash(keel build:*), Bash(keel status), Bash(command -v keel), Bash(tail:*), Bash(cat:*), Read
 ---
 
-If `keel` isn't installed (`command -v keel` prints nothing), tell the user to run `npm i -g keel-cli` and stop.
+If `keel` isn't installed (`command -v keel` prints nothing), tell the user to run `npm i -g @garimatanejaa/keel` and stop.
 
 1. Run `keel build $ARGUMENTS` **in the background**: a build can take a long time. Follow `.keel/<feature>/run.log` every minute or so and give the user a one-line update when a round finishes.
 2. When it ends, read the latest `.keel/<feature>/review-<n>.json` and report: pass or not, rounds, cost so far, and any issues left.

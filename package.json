@@ -1,5 +1,5 @@
 {
-  "name": "keel-cli",
+  "name": "@garimatanejaa/keel",
   "version": "0.2.0",
   "description": "PRD in, reviewed pull request out. An agent pipeline on the Claude Agent SDK.",
   "scripts": {
