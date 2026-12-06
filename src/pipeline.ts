@@ -1,0 +1,314 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { extractJson, runStage, stripJson, type StageResult } from "./agent.js";
+import { mcpHints, type KeelConfig, type StageName } from "./config.js";
+import { ensureWorktree, git, runCheck, stagedDiff, type CheckResult } from "./git.js";
+import { ImpactMap } from "./impact.js";
+import { c, log } from "./log.js";
+import { prompt } from "./prompts.js";
+import {
+  featureDir,
+  hasArtifact,
+  readArtifact,
+  saveState,
+  writeArtifact,
+  type FeatureState,
+  type Phase,
+} from "./state.js";
+
+/**
+ * The pipeline is ordinary code on purpose: stage order, the plan gate,
+ * budgets and resume points never depend on what a model decides.
+ *
+ *   new → understood → mapped → sized → designed ◆ approved → built → pr-open
+ */
+
+const SYSTEM = (role: string) =>
+  `You are Keel's ${role}. Keel is a tool that takes a PRD to a reviewed pull request. ` +
+  `Be concrete and cite real files and symbols. Never invent code you have not looked at.`;
+
+class BudgetExceeded extends Error {}
+
+function charge(config: KeelConfig, state: FeatureState, result: StageResult, root: string) {
+  state.costUsd = Number((state.costUsd + result.costUsd).toFixed(4));
+  saveState(root, state);
+  if (state.costUsd > config.budgets.maxCostUsd) {
+    throw new BudgetExceeded(
+      `Cost budget reached ($${state.costUsd.toFixed(2)} of $${config.budgets.maxCostUsd}). ` +
+        `Raise budgets.maxCostUsd in keel.config.json and run \`keel resume\`.`,
+    );
+  }
+}
+
+function requireOk(stage: string, result: StageResult) {
+  if (!result.ok) throw new Error(`${stage} stage did not finish (${result.error ?? "empty answer"}). Run \`keel resume\` to retry.`);
+}
+
+function advance(root: string, state: FeatureState, phase: Phase) {
+  state.phase = phase;
+  saveState(root, state);
+}
+
+async function stage(
+  name: StageName,
+  config: KeelConfig,
+  state: FeatureState,
+  root: string,
+  role: string,
+  promptName: string,
+  vars: Record<string, string>,
+) {
+  log.stage(name, role);
+  const result = await runStage({
+    stage: name,
+    config,
+    system: SYSTEM(role),
+    prompt: prompt(root, promptName, { ...vars, mcp: mcpHints(config, name, { noMcp: state.noMcp }) }),
+    cwd: state.repoPath,
+    access: "read",
+    noMcp: state.noMcp,
+  });
+  requireOk(name, result);
+  charge(config, state, result, root);
+  log.step(c.dim(`${result.turns} turns · $${result.costUsd.toFixed(2)}`));
+  return result.text;
+}
+
+// ─── Plan: Understand → Map → Size → Design ────────────────────────────────
+
+interface Question {
+  question: string;
+  why: string;
+}
+
+async function askQuestions(questions: Question[], interactive: boolean): Promise<string> {
+  if (questions.length === 0) return "_No open questions._";
+  if (!interactive) {
+    return questions
+      .map((q, i) => `${i + 1}. **${q.question}**\n   _Why:_ ${q.why}\n   _Answer:_ none available. State your assumption in the spec.`)
+      .join("\n");
+  }
+  log.gate(`${questions.length} question(s) about the PRD. Press Enter to let Keel assume.`);
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const out: string[] = [];
+  try {
+    for (const [i, q] of questions.entries()) {
+      console.log(`\n  ${c.bold(`${i + 1}. ${q.question}`)}\n  ${c.dim(q.why)}`);
+      const answer = (await rl.question(`  ${c.teal("›")} `)).trim();
+      out.push(`${i + 1}. **${q.question}**\n   _Why:_ ${q.why}\n   _Answer:_ ${answer || "no answer: assume and say so in the spec."}`);
+    }
+  } finally {
+    rl.close();
+  }
+  return out.join("\n");
+}
+
+export async function runPlan(config: KeelConfig, state: FeatureState, root: string) {
+  const prd = readArtifact(root, state.slug, "prd.md");
+  try {
+    if (state.phase === "new") {
+      const raw = await stage("understand", config, state, root, "PRD analyst", "understand-questions", { prd });
+      const { questions } = extractJson<{ questions: Question[] }>(raw);
+      const answers = await askQuestions(questions ?? [], !state.nonInteractive);
+      writeArtifact(root, state.slug, "questions.md", `# Questions\n\n${answers}`);
+      const spec = await stage("understand", config, state, root, "PRD analyst", "understand-spec", { prd, answers });
+      writeArtifact(root, state.slug, "spec.md", spec);
+      advance(root, state, "understood");
+    }
+    const spec = () => readArtifact(root, state.slug, "spec.md");
+
+    if (state.phase === "understood") {
+      const raw = await stage("map", config, state, root, "impact mapper", "map", { spec: spec() });
+      const map = ImpactMap.parse(extractJson(raw));
+      writeArtifact(root, state.slug, "impact-map.md", stripJson(raw));
+      writeArtifact(root, state.slug, "impact-map.json", JSON.stringify(map, null, 2));
+      const files = new Set(map.services.flatMap((s) => s.changes.map((ch) => ch.file)));
+      log.step(`${map.services.length} service(s), ${files.size} file(s), ${map.migrations.length} migration(s)`);
+      advance(root, state, "mapped");
+    }
+    const impact = () => readArtifact(root, state.slug, "impact-map.md") + "\n\n```json\n" + readArtifact(root, state.slug, "impact-map.json") + "```";
+
+    if (state.phase === "mapped") {
+      const sizing = await stage("size", config, state, root, "estimator", "size", { spec: spec(), impact: impact() });
+      writeArtifact(root, state.slug, "sizing.md", sizing);
+      advance(root, state, "sized");
+    }
+
+    if (state.phase === "sized") {
+      const design = await stage("design", config, state, root, "tech designer", "design", {
+        spec: spec(),
+        impact: impact(),
+        sizing: readArtifact(root, state.slug, "sizing.md"),
+      });
+      writeArtifact(root, state.slug, "design.md", design);
+      advance(root, state, "designed");
+    }
+
+    if (state.phase === "designed") {
+      const dir = featureDir(root, state.slug);
+      log.gate(`Plan ready in ${c.bold(dir)}`);
+      console.log(`  Review spec.md, impact-map.md, sizing.md and design.md. Edit anything you disagree with.`);
+      console.log(`  Then run ${c.teal(`keel approve plan ${state.slug}`)} and ${c.teal(`keel build ${state.slug}`)}.`);
+    }
+  } catch (e) {
+    if (e instanceof BudgetExceeded) log.warn(e.message);
+    else throw e;
+  }
+}
+
+export function approvePlan(root: string, state: FeatureState) {
+  if (state.phase !== "designed") {
+    throw new Error(`Nothing to approve: "${state.slug}" is at "${state.phase}". The plan gate opens after the design stage.`);
+  }
+  state.approvedAt = new Date().toISOString();
+  advance(root, state, "approved");
+  log.ok(`Plan approved. Run ${c.teal(`keel build ${state.slug}`)}.`);
+}
+
+// ─── Build: Builder ⇄ Reviewer in a worktree ───────────────────────────────
+
+interface ReviewIssue {
+  file: string;
+  line?: number;
+  severity: "blocker" | "major" | "minor";
+  comment: string;
+}
+interface Review {
+  verdict: "pass" | "changes";
+  summary: string;
+  issues: ReviewIssue[];
+}
+
+function conventions(config: KeelConfig) {
+  const file = resolve(config.root, config.conventions);
+  return existsSync(file) ? readFileSync(file, "utf8") : "_No conventions.md yet. Follow the style of the surrounding code._";
+}
+
+function formatChecks(checks: Array<CheckResult | null>) {
+  const ran = checks.filter((x): x is CheckResult => x !== null);
+  if (ran.length === 0) return "_No test or lint command configured._";
+  return ran.map((r) => `### \`${r.command}\`: ${r.ok ? "passed" : "FAILED"}\n\n\`\`\`\n${r.output.trim() || "(no output)"}\n\`\`\``).join("\n\n");
+}
+
+function formatIssues(review: Review | null) {
+  if (!review) return "_First round: no review yet._";
+  return review.issues.map((i) => `- [${i.severity}] ${i.file}${i.line ? `:${i.line}` : ""}: ${i.comment}`).join("\n") || "_None._";
+}
+
+export async function runBuild(config: KeelConfig, state: FeatureState, root: string) {
+  if (!["approved", "built"].includes(state.phase)) {
+    throw new Error(`"${state.slug}" is at "${state.phase}". Build needs an approved plan: \`keel approve plan ${state.slug}\`.`);
+  }
+  if (state.phase === "built") {
+    log.ok(`Already built on ${state.branch}. Run \`keel pr ${state.slug}\` to open the PR.`);
+    return;
+  }
+
+  const branch = state.branch ?? `keel/${state.slug}`;
+  const worktree = state.worktree ?? join(root, ".keel", "worktrees", state.slug);
+  ensureWorktree(config.repo.path, worktree, branch, state.baseRef);
+  Object.assign(state, { branch, worktree });
+  saveState(root, state);
+  log.stage("build", `${branch} → ${worktree}`);
+
+  const plan = {
+    spec: readArtifact(root, state.slug, "spec.md"),
+    impact: readArtifact(root, state.slug, "impact-map.md"),
+    design: readArtifact(root, state.slug, "design.md"),
+    conventions: conventions(config),
+  };
+
+  let review: Review | null = null;
+  try {
+    for (let round = state.reviewRounds + 1; round <= config.budgets.maxReviewRounds; round++) {
+      log.stage(`builder · round ${round}`);
+      const built = await runStage({
+        stage: "build",
+        config,
+        system: SYSTEM("builder"),
+        prompt: prompt(root, "build", {
+          ...plan,
+          round: String(round),
+          issues: formatIssues(review),
+          testCommand: config.repo.testCommand ?? "(none configured)",
+          mcp: mcpHints(config, "build", { noMcp: state.noMcp }),
+        }),
+        cwd: worktree,
+        access: "build",
+        maxTurns: config.budgets.maxBuildTurns,
+        noMcp: state.noMcp,
+      });
+      charge(config, state, built, root);
+      if (!built.ok) log.warn(`Builder stopped early (${built.error}). Reviewing what it has so far.`);
+
+      const checks = [runCheck(worktree, config.repo.lintCommand), runCheck(worktree, config.repo.testCommand)];
+      const checksPassed = checks.every((r) => r === null || r.ok);
+      log.step(`checks: ${checksPassed ? c.green("passed") : c.red("failed")}`);
+      const { diff, files } = stagedDiff(worktree, state.baseRef);
+      if (files.length === 0) throw new Error("The builder made no changes. Check the plan and run `keel build` again.");
+
+      log.stage(`reviewer · round ${round}`, `${files.length} file(s) changed`);
+      const reviewed = await runStage({
+        stage: "review",
+        config,
+        system: SYSTEM("reviewer. You did not write this code and you do not see the builder's reasoning"),
+        prompt: prompt(root, "review", {
+          ...plan,
+          diff: diff.length > 120_000 ? diff.slice(0, 120_000) + "\n…(diff truncated)" : diff,
+          checks: formatChecks(checks),
+          mcp: mcpHints(config, "review", { noMcp: state.noMcp }),
+        }),
+        cwd: worktree,
+        access: "read",
+        noMcp: state.noMcp,
+      });
+      requireOk("review", reviewed);
+      charge(config, state, reviewed, root);
+      review = extractJson<Review>(reviewed.text);
+      writeArtifact(root, state.slug, `review-${round}.json`, JSON.stringify(review, null, 2));
+      state.reviewRounds = round;
+      saveState(root, state);
+
+      const blockers = review.issues.filter((i) => i.severity !== "minor").length;
+      log.step(`${review.verdict === "pass" ? c.green("pass") : c.amber("changes requested")}: ${review.summary} (${blockers} blocking)`);
+
+      if (review.verdict === "pass" && checksPassed) {
+        git(worktree, ["commit", "-m", `feat: ${state.title ?? state.slug}\n\nPlanned and built by Keel. Plan: .keel/${state.slug}/`]);
+        advance(root, state, "built");
+        log.ok(`Built and reviewed on ${c.bold(branch)} after ${round} round(s), $${state.costUsd.toFixed(2)} so far.`);
+        log.gate(`Look at the branch, then run ${c.teal(`keel pr ${state.slug}`)} to push it and open the PR.`);
+        return;
+      }
+    }
+    log.warn(
+      `Reviewer still wants changes after ${config.budgets.maxReviewRounds} round(s). ` +
+        `Changes are staged in ${worktree}. Fix them by hand, or raise budgets.maxReviewRounds and run \`keel build\` again.`,
+    );
+  } catch (e) {
+    if (e instanceof BudgetExceeded) log.warn(e.message);
+    else throw e;
+  }
+}
+
+// ─── PR: Keel pushes and opens it, never the agents ────────────────────────
+
+export function openPr(root: string, state: FeatureState) {
+  if (state.phase !== "built" || !state.branch || !state.worktree) {
+    throw new Error(`"${state.slug}" is at "${state.phase}". Run \`keel build\` until the reviewer passes.`);
+  }
+  log.stage("pr", state.branch);
+  git(state.worktree, ["push", "-u", "origin", state.branch]);
+  const spec = hasArtifact(root, state.slug, "spec.md") ? readArtifact(root, state.slug, "spec.md") : "";
+  const body =
+    `${spec.split("\n").slice(0, 40).join("\n")}\n\n---\n` +
+    `Planned and built by Keel in ${state.reviewRounds} review round(s). Full plan: \`.keel/${state.slug}/\`.`;
+  const url = execFileSync("gh", ["pr", "create", "--title", state.title ?? state.slug, "--body", body, "--base", state.baseRef], {
+    cwd: state.worktree,
+    encoding: "utf8",
+  }).trim();
+  state.prUrl = url;
+  advance(root, state, "pr-open");
+  log.ok(`PR opened: ${url}`);
+}
