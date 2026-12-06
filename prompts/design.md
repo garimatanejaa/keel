@@ -24,7 +24,7 @@ Every API, event or schema that's added or changed, written out exactly (request
 ## Data changes
 Tables, columns, indexes, migrations, backfills. "None" if none.
 ## Changes by file
-In build order. For each: the file, what to change, and which existing code to reuse.
+In build order. For each: the file, what to change, and which existing code to reuse. Where an existing helper almost fits, generalise it in place (keeping its current callers working) instead of writing a second version. Never change the PRD or anything under a `prds/` folder.
 ## Tests
 Which acceptance criterion each test covers.
 ## Rollout and rollback

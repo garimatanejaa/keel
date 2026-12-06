@@ -1,0 +1,12 @@
+{
+  "name": "keel",
+  "description": "PRD in, reviewed pull request out. Plan, approve, build and open the PR with Keel from inside Claude Code.",
+  "author": {
+    "name": "Garima Taneja"
+  },
+  "homepage": "https://github.com/garimatanejaa/keel",
+  "repository": "https://github.com/garimatanejaa/keel",
+  "license": "MIT",
+  "keywords": ["prd", "planning", "code-review", "agents"],
+  "version": "0.2.0"
+}

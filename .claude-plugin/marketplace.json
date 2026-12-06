@@ -1,0 +1,14 @@
+{
+  "name": "keel",
+  "description": "Keel: PRD in, reviewed pull request out",
+  "owner": {
+    "name": "Garima Taneja"
+  },
+  "plugins": [
+    {
+      "name": "keel",
+      "source": "./",
+      "description": "/keel:plan, /keel:approve, /keel:build, /keel:pr and /keel:status run the keel CLI from Claude Code."
+    }
+  ]
+}

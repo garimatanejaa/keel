@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -78,18 +79,38 @@ async function stage(
 
 // ─── Plan: Understand → Map → Size → Design ────────────────────────────────
 
+const PLAN_FILES = ["spec.md", "impact-map.md", "impact-map.json", "sizing.md", "design.md"];
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** Write a plan file and remember its hash, so the gate can tell what the person edited. */
+function writePlan(root: string, state: FeatureState, name: string, content: string) {
+  writeArtifact(root, state.slug, name, content);
+  state.planHashes = { ...state.planHashes, [name]: sha(readArtifact(root, state.slug, name)) };
+  saveState(root, state);
+}
+
+/** What the builder and reviewer are told about which plan file wins. */
+function precedence(state: FeatureState) {
+  const edited = state.editedPlanFiles ?? [];
+  const base =
+    "design.md is the final word on how to build this. Where spec.md, impact-map.md or sizing.md disagree with design.md, follow design.md and don't report the difference as a problem.";
+  return edited.length
+    ? `${base} The person edited ${edited.join(", ")} after Keel wrote the plan, so those edits are deliberate decisions.`
+    : base;
+}
+
 interface Question {
   question: string;
   why: string;
 }
 
-async function askQuestions(questions: Question[], interactive: boolean): Promise<string> {
+const assumeAll = (questions: Question[]) =>
+  questions
+    .map((q, i) => `${i + 1}. **${q.question}**\n   _Why:_ ${q.why}\n   _Answer:_ none available. State your assumption in the spec.`)
+    .join("\n");
+
+async function askQuestions(questions: Question[]): Promise<string> {
   if (questions.length === 0) return "_No open questions._";
-  if (!interactive) {
-    return questions
-      .map((q, i) => `${i + 1}. **${q.question}**\n   _Why:_ ${q.why}\n   _Answer:_ none available. State your assumption in the spec.`)
-      .join("\n");
-  }
   log.gate(`${questions.length} question(s) about the PRD. Press Enter to let Keel assume.`);
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const out: string[] = [];
@@ -105,25 +126,57 @@ async function askQuestions(questions: Question[], interactive: boolean): Promis
   return out.join("\n");
 }
 
+async function writeSpec(config: KeelConfig, state: FeatureState, root: string, prd: string, answers: string) {
+  writeArtifact(root, state.slug, "questions.md", `# Questions\n\n${answers}`);
+  const spec = await stage("understand", config, state, root, "PRD analyst", "understand-spec", { prd, answers });
+  writePlan(root, state, "spec.md", spec);
+  advance(root, state, "understood");
+}
+
+/** `keel answer`: answers to questions asked without a terminal, then carry on planning. */
+export async function answerQuestions(config: KeelConfig, state: FeatureState, root: string, text: string | null) {
+  if (state.phase !== "questions") throw new Error(`"${state.slug}" isn't waiting for answers (it's at "${state.phase}").`);
+  const questions: Question[] = JSON.parse(readArtifact(root, state.slug, "questions.json"));
+  const listed = questions.map((q, i) => `${i + 1}. **${q.question}**\n   _Why:_ ${q.why}`).join("\n");
+  const answers = text ? `${listed}\n\n## Answers from the person\n\n${text.trim()}\n\nAny question not answered above: assume, and say so in the spec.` : assumeAll(questions);
+  try {
+    await writeSpec(config, state, root, readArtifact(root, state.slug, "prd.md"), answers);
+  } catch (e) {
+    if (e instanceof BudgetExceeded) return log.warn(e.message);
+    throw e;
+  }
+  await runPlan(config, state, root);
+}
+
 export async function runPlan(config: KeelConfig, state: FeatureState, root: string) {
   const prd = readArtifact(root, state.slug, "prd.md");
   try {
     if (state.phase === "new") {
       const raw = await stage("understand", config, state, root, "PRD analyst", "understand-questions", { prd });
-      const { questions } = extractJson<{ questions: Question[] }>(raw);
-      const answers = await askQuestions(questions ?? [], !state.nonInteractive);
-      writeArtifact(root, state.slug, "questions.md", `# Questions\n\n${answers}`);
-      const spec = await stage("understand", config, state, root, "PRD analyst", "understand-spec", { prd, answers });
-      writeArtifact(root, state.slug, "spec.md", spec);
-      advance(root, state, "understood");
+      const questions = extractJson<{ questions: Question[] }>(raw).questions ?? [];
+      writeArtifact(root, state.slug, "questions.json", JSON.stringify(questions, null, 2));
+      if (questions.length > 0 && !state.nonInteractive && !process.stdin.isTTY) {
+        // No terminal to ask in (e.g. run by the Claude Code plugin): hand the questions back and stop.
+        advance(root, state, "questions");
+        log.gate(`${questions.length} question(s) about the PRD, saved to ${join(featureDir(root, state.slug), "questions.json")}:`);
+        questions.forEach((q, i) => log.line(`  ${i + 1}. ${q.question}\n     why: ${q.why}`));
+        log.line(`\nAnswer with: keel answer ${state.slug} --text "1. … 2. …"   (or --file answers.md, or --assume)`);
+        return;
+      }
+      const answers = state.nonInteractive ? assumeAll(questions) : await askQuestions(questions);
+      await writeSpec(config, state, root, prd, answers);
+    }
+    if (state.phase === "questions") {
+      log.warn(`Waiting for answers. Run \`keel answer ${state.slug} --text "…"\` (or --assume).`);
+      return;
     }
     const spec = () => readArtifact(root, state.slug, "spec.md");
 
     if (state.phase === "understood") {
       const raw = await stage("map", config, state, root, "impact mapper", "map", { spec: spec() });
       const map = ImpactMap.parse(extractJson(raw));
-      writeArtifact(root, state.slug, "impact-map.md", stripJson(raw));
-      writeArtifact(root, state.slug, "impact-map.json", JSON.stringify(map, null, 2));
+      writePlan(root, state, "impact-map.md", stripJson(raw));
+      writePlan(root, state, "impact-map.json", JSON.stringify(map, null, 2));
       const files = new Set(map.services.flatMap((s) => s.changes.map((ch) => ch.file)));
       log.step(`${map.services.length} service(s), ${files.size} file(s), ${map.migrations.length} migration(s)`);
       advance(root, state, "mapped");
@@ -132,7 +185,7 @@ export async function runPlan(config: KeelConfig, state: FeatureState, root: str
 
     if (state.phase === "mapped") {
       const sizing = await stage("size", config, state, root, "estimator", "size", { spec: spec(), impact: impact() });
-      writeArtifact(root, state.slug, "sizing.md", sizing);
+      writePlan(root, state, "sizing.md", sizing);
       advance(root, state, "sized");
     }
 
@@ -142,7 +195,7 @@ export async function runPlan(config: KeelConfig, state: FeatureState, root: str
         impact: impact(),
         sizing: readArtifact(root, state.slug, "sizing.md"),
       });
-      writeArtifact(root, state.slug, "design.md", design);
+      writePlan(root, state, "design.md", design);
       advance(root, state, "designed");
     }
 
@@ -161,6 +214,17 @@ export async function runPlan(config: KeelConfig, state: FeatureState, root: str
 export function approvePlan(root: string, state: FeatureState) {
   if (state.phase !== "designed") {
     throw new Error(`Nothing to approve: "${state.slug}" is at "${state.phase}". The plan gate opens after the design stage.`);
+  }
+  const edited = PLAN_FILES.filter((f) => {
+    const was = state.planHashes?.[f];
+    return was && hasArtifact(root, state.slug, f) && sha(readArtifact(root, state.slug, f)) !== was;
+  });
+  state.editedPlanFiles = edited;
+  if (edited.length) {
+    log.step(`You edited ${edited.join(", ")}. The builder and reviewer will treat design.md as the final word.`);
+    if (edited.includes("impact-map.md") && !edited.includes("impact-map.json")) {
+      log.warn("impact-map.md changed but impact-map.json didn't: `keel replay` scores the .json, so update it too.");
+    }
   }
   state.approvedAt = new Date().toISOString();
   advance(root, state, "approved");
@@ -218,7 +282,9 @@ export async function runBuild(config: KeelConfig, state: FeatureState, root: st
     impact: readArtifact(root, state.slug, "impact-map.md"),
     design: readArtifact(root, state.slug, "design.md"),
     conventions: conventions(config),
+    precedence: precedence(state),
   };
+  const protectedPaths = state.prdSource ? [join(worktree, state.prdSource)] : [];
 
   let review: Review | null = null;
   try {
@@ -239,6 +305,7 @@ export async function runBuild(config: KeelConfig, state: FeatureState, root: st
         access: "build",
         maxTurns: config.budgets.maxBuildTurns,
         noMcp: state.noMcp,
+        protectedPaths,
       });
       charge(config, state, built, root);
       if (!built.ok) log.warn(`Builder stopped early (${built.error}). Reviewing what it has so far.`);

@@ -25,6 +25,8 @@ export interface StageRun {
   access: Access;
   maxTurns?: number;
   noMcp?: boolean;
+  /** Absolute paths no tool may edit, whatever the stage (e.g. the PRD). */
+  protectedPaths?: string[];
 }
 
 export interface StageResult {
@@ -46,7 +48,8 @@ const FORBIDDEN_COMMANDS: Array<[RegExp, string]> = [
   [/\b(sudo|ssh|scp)\b/, "Not allowed inside a Keel build."],
 ];
 
-export function guard(cwd: string, access: Access): HookCallback {
+export function guard(cwd: string, access: Access, protectedPaths: string[] = []): HookCallback {
+  const locked = new Set(protectedPaths.map((p) => resolve(p)));
   return async (input) => {
     if (input.hook_event_name !== "PreToolUse") return {};
     const deny = (reason: string) => {
@@ -73,6 +76,7 @@ export function guard(cwd: string, access: Access): HookCallback {
       const abs = isAbsolute(target) ? target : resolve(cwd, target);
       const rel = relative(cwd, abs);
       if (rel.startsWith("..") || isAbsolute(rel)) return deny(`Edits must stay inside the worktree (${cwd}).`);
+      if (locked.has(abs)) return deny("The PRD is input to Keel, never something to change.");
     }
     return {};
   };
@@ -109,7 +113,7 @@ export async function runStage(run: StageRun): Promise<StageResult> {
       maxTurns,
       tools,
       permissionMode: run.access === "build" ? "acceptEdits" : "default",
-      hooks: { PreToolUse: [{ hooks: [guard(run.cwd, run.access)] }] },
+      hooks: { PreToolUse: [{ hooks: [guard(run.cwd, run.access, run.protectedPaths)] }] },
     },
   });
 

@@ -1,0 +1,64 @@
+# Every push to main: if package.json has a version that isn't on npm yet, test, publish it
+# (tokenless trusted publishing) and create the v<version> tag + GitHub release.
+# Otherwise nothing happens. So a release is just: `npm run release -- patch` and `git push`.
+# Users then get it with `keel update` (keel also tells them once a day when they're behind),
+# and Claude Code plugin users get the new plugin version from this repo's main.
+# Keep this file name: npm trusted publishing is tied to `release.yml`.
+name: release
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write # tag + GitHub release
+  id-token: write # npm trusted publishing + provenance
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # Node 24 ships npm >= 11.5.1, which trusted publishing needs.
+      # No registry-url here: it would inject a token that overrides OIDC.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: New version?
+        id: v
+        run: |
+          V=$(node -p 'require("./package.json").version')
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if [ -n "$(npm view "keel-cli@$V" version 2>/dev/null)" ]; then
+            echo "v$V is already on npm: nothing to release."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.v.outputs.new == 'true'
+        run: npm ci
+
+      - if: steps.v.outputs.new == 'true'
+        run: npm test
+
+      - name: Plugin version must match
+        if: steps.v.outputs.new == 'true'
+        run: test "$(node -p 'require("./.claude-plugin/plugin.json").version')" = "${{ steps.v.outputs.version }}"
+
+      - name: Publish to npm
+        if: steps.v.outputs.new == 'true'
+        run: npm publish --provenance --access public
+
+      - name: Tag + GitHub release
+        if: steps.v.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.v.outputs.version }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes

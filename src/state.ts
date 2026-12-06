@@ -9,6 +9,7 @@ import { join } from "node:path";
 
 export type Phase =
   | "new"
+  | "questions" // waiting for `keel answer` (questions asked without a terminal, e.g. from the plugin)
   | "understood"
   | "mapped"
   | "sized"
@@ -33,6 +34,12 @@ export interface FeatureState {
   /** The ref the feature branch starts from (config baseBranch, or a commit for replays). */
   baseRef: string;
   title?: string;
+  /** The PRD's path inside the repo, if it lives there. Agents may never edit it. */
+  prdSource?: string;
+  /** sha256 of each plan file as Keel wrote it, to spot the person's edits at the gate. */
+  planHashes?: Record<string, string>;
+  /** Plan files the person edited before approving. Builder and reviewer are told design.md wins. */
+  editedPlanFiles?: string[];
   nonInteractive?: boolean;
   noMcp?: boolean;
 }

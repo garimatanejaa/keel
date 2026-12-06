@@ -1,0 +1,50 @@
+// The CLI itself, on a throwaway git repo. No model calls.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+const env = { ...process.env, NO_COLOR: "1", KEEL_NO_UPDATE_CHECK: "1" };
+const keel = (cwd, ...args) => spawnSync(process.execPath, [CLI, ...args], { cwd, env, encoding: "utf8" });
+
+function repo() {
+  const dir = mkdtempSync(join(tmpdir(), "keel-cli-"));
+  const git = (...a) => execFileSync("git", a, { cwd: dir });
+  git("init", "-q", "-b", "main");
+  git("config", "user.email", "t@example.com");
+  git("config", "user.name", "t");
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { test: "echo ok" } }));
+  git("add", "-A");
+  git("commit", "-qm", "init");
+  return dir;
+}
+
+test("--version matches package.json", () => {
+  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(keel(tmpdir(), "--version").stdout.trim(), version);
+});
+
+test("init writes config and conventions, ignores .keel, and never overwrites", () => {
+  const dir = repo();
+  assert.equal(keel(dir, "init").status, 0);
+  const config = JSON.parse(readFileSync(join(dir, "keel.config.json"), "utf8"));
+  assert.equal(config.repo.testCommand, "npm test");
+  assert.deepEqual(config.mcpServers, {});
+  assert.ok(existsSync(join(dir, "conventions.md")));
+  assert.match(readFileSync(join(dir, ".gitignore"), "utf8"), /^\.keel\/$/m);
+  assert.match(keel(dir, "init").stdout, /already exists/);
+});
+
+test("commands explain what's missing instead of crashing", () => {
+  const dir = repo();
+  assert.match(keel(dir, "plan", "nope.md").stderr, /keel init/);
+  keel(dir, "init");
+  assert.match(keel(dir, "plan", "nope.md").stderr, /No such file/);
+  assert.match(keel(dir, "build").stderr, /No features yet/);
+  assert.match(keel(dir, "approve", "deploy").stderr, /Unknown gate/);
+  assert.match(keel(dir, "status").stdout, /No features yet/);
+});

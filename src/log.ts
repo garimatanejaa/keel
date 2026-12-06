@@ -1,3 +1,5 @@
+import { appendFileSync } from "node:fs";
+
 const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
 const paint = (code: number) => (s: string) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
 
@@ -10,12 +12,34 @@ export const c = {
   green: paint(32),
 };
 
+/**
+ * Every line Keel prints for a feature is also appended to .keel/<feature>/run.log,
+ * so a long build started in the background (e.g. from the Claude Code plugin) can be followed.
+ */
+let logFile: string | null = null;
+export function setLogFile(path: string | null) {
+  logFile = path;
+}
+
+const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+function out(line: string, stream: "out" | "err" = "out") {
+  (stream === "err" ? console.error : console.log)(line);
+  if (logFile) {
+    try {
+      appendFileSync(logFile, `${new Date().toISOString().slice(11, 19)} ${strip(line).trimStart()}\n`);
+    } catch {
+      logFile = null; // the feature folder went away; keep printing to the terminal
+    }
+  }
+}
+
 export const log = {
-  stage: (name: string, detail = "") => console.log(`\n${c.teal("▸")} ${c.bold(name)}${detail ? c.dim(`  ${detail}`) : ""}`),
-  step: (msg: string) => console.log(`  ${c.dim("·")} ${msg}`),
-  tool: (msg: string) => console.log(`    ${c.dim(msg)}`),
-  ok: (msg: string) => console.log(`${c.green("✓")} ${msg}`),
-  warn: (msg: string) => console.log(`${c.amber("!")} ${msg}`),
-  gate: (msg: string) => console.log(`\n${c.amber("◆ GATE")} ${msg}`),
-  error: (msg: string) => console.error(`${c.red("✗")} ${msg}`),
+  stage: (name: string, detail = "") => out(`\n${c.teal("▸")} ${c.bold(name)}${detail ? c.dim(`  ${detail}`) : ""}`),
+  step: (msg: string) => out(`  ${c.dim("·")} ${msg}`),
+  tool: (msg: string) => out(`    ${c.dim(msg)}`),
+  ok: (msg: string) => out(`${c.green("✓")} ${msg}`),
+  warn: (msg: string) => out(`${c.amber("!")} ${msg}`),
+  gate: (msg: string) => out(`\n${c.amber("◆ GATE")} ${msg}`),
+  line: (msg: string) => out(msg),
+  error: (msg: string) => out(`${c.red("✗")} ${msg}`, "err"),
 };

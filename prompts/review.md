@@ -7,10 +7,14 @@ You may read files in the worktree to check context. Use code search to look for
 Check:
 1. Every acceptance criterion in the spec is implemented and covered by a test.
 2. The diff matches the design, or the deviation is justified.
-3. No logic duplicated from elsewhere in the codebase.
+3. No logic duplicated from elsewhere in the codebase, including a new helper that is a near-copy of an existing one that could have been generalised.
 4. The conventions are followed.
 5. Error handling, edge cases and security in the changed code.
 6. The checks below passed.
+
+{{precedence}}
+
+The PRD is input: never ask for changes to it or to anything under a `prds/` folder, even if it looks out of date.
 
 <spec>
 {{spec}}

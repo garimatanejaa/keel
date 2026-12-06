@@ -3,7 +3,7 @@ import { basename, join } from "node:path";
 import type { KeelConfig } from "./config.js";
 import { changedFiles, ensureWorktree, git } from "./git.js";
 import { ImpactMap, normalize, predictedFiles } from "./impact.js";
-import { c, log } from "./log.js";
+import { c, log, setLogFile } from "./log.js";
 import { runBuild, runPlan } from "./pipeline.js";
 import { createFeature, featureDir, loadState, readArtifact, saveState, slugify, writeArtifact } from "./state.js";
 
@@ -73,6 +73,7 @@ export async function runReplay(config: KeelConfig, root: string, opts: ReplayOp
     title: slug,
   });
   copyFileSync(opts.prd, join(featureDir(root, slug), "prd.md"));
+  setLogFile(join(featureDir(root, slug), "run.log"));
   log.stage("replay", `${opts.before} → ${opts.after}${opts.noMcp ? " · no MCP" : ""}`);
 
   await runPlan(config, state, root);
