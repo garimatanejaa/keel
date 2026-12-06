@@ -141,7 +141,7 @@ program
   .description(`update keel to the latest version on npm (${PACKAGE})`)
   .action(async () => {
     const latest = await latestVersion(5000);
-    if (!latest) throw new Error("Couldn't reach npm. Try: npm i -g @garimatanejaa/keel@latest");
+    if (!latest) throw new Error("Couldn't get the latest version from npm. Install from GitHub instead: npm i -g github:garimatanejaa/keel");
     if (!newer(latest, VERSION)) return log.ok(`keel ${VERSION} is the latest.`);
     log.step(`Updating ${VERSION} → ${latest}`);
     const res = spawnSync("npm", ["install", "-g", `${PACKAGE}@latest`], { stdio: "inherit" });

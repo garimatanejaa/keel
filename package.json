@@ -6,10 +6,10 @@
     "build": "tsc",
     "dev": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "npm run build",
     "test": "npm run build && node --test",
     "version": "node scripts/sync-plugin-version.js && git add .claude-plugin/plugin.json",
-    "release": "npm test && npm version"
+    "release": "npm test && npm version",
+    "prepare": "npm run build"
   },
   "license": "MIT",
   "dependencies": {

@@ -17,9 +17,15 @@ npm i -g @garimatanejaa/keel
 keel --version
 ```
 
+Or straight from GitHub (it builds itself on install):
+
+```bash
+npm i -g github:garimatanejaa/keel
+```
+
 You need Node 20+, git, the [GitHub CLI](https://cli.github.com/) (`gh`) for `keel pr`, and credentials for the Agent SDK (for example `ANTHROPIC_API_KEY`; see the SDK docs).
 
-**Update:** `keel update`. Keel also tells you, at most once a day, when a newer version is out (set `KEEL_NO_UPDATE_CHECK=1` to turn that off).
+**Update:** `keel update` (or re-run the GitHub install above). Keel also tells you, at most once a day, when a newer version is out (set `KEEL_NO_UPDATE_CHECK=1` to turn that off).
 
 ### In Claude Code
 
