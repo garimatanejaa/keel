@@ -10,6 +10,7 @@ import { answerQuestions, approvePlan, openPr, runBuild, runPlan } from "./pipel
 import { runReplay } from "./replay.js";
 import { createFeature, featureDir, KEEL_DIR, latestFeature, loadState, slugify, type FeatureState } from "./state.js";
 import { latestVersion, newer, notifyIfOutdated, PACKAGE } from "./update.js";
+import { add, cacheHitRate, pct, ZERO } from "./usage.js";
 
 const VERSION: string = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const root = process.cwd();
@@ -112,14 +113,37 @@ program
   .action(() => {
     const base = resolve(root, KEEL_DIR);
     if (!existsSync(base)) return log.step("No features yet.");
-    let total = 0;
+    let total = ZERO;
+    console.log(c.dim(`${"feature".padEnd(32)} ${"stage".padEnd(12)} ${"cost".padStart(7)}  ${"cached".padStart(6)}`));
     for (const slug of readdirSync(base)) {
       if (!existsSync(join(base, slug, "state.json"))) continue;
       const s = loadState(root, slug);
-      total += s.costUsd;
-      console.log(`${c.bold(slug.padEnd(32))} ${s.phase.padEnd(12)} $${s.costUsd.toFixed(2).padStart(6)}  ${c.dim(s.prUrl ?? s.branch ?? "")}`);
+      const u = s.usage ?? { ...ZERO, costUsd: s.costUsd };
+      total = add(total, u);
+      const cached = s.usage ? pct(cacheHitRate(u)).padStart(6) : "     –";
+      console.log(`${c.bold(slug.padEnd(32))} ${s.phase.padEnd(12)} $${u.costUsd.toFixed(2).padStart(6)}  ${cached}  ${c.dim(s.prUrl ?? s.branch ?? "")}`);
     }
-    console.log(c.dim(`${"total".padEnd(32)} ${"".padEnd(12)} $${total.toFixed(2).padStart(6)}`));
+    console.log(c.dim(`${"total".padEnd(32)} ${"".padEnd(12)} $${total.costUsd.toFixed(2).padStart(6)}  ${pct(cacheHitRate(total)).padStart(6)}`));
+  });
+
+program
+  .command("cost")
+  .argument("[name]", "feature name (defaults to the latest)")
+  .description("cost and prompt-cache use for each step of a feature")
+  .action((name?: string) => {
+    const s = loadState(root, name ?? latestFeature(root));
+    const runs = s.runs ?? [];
+    if (!runs.length) return log.step(`No cost recorded per step for "${s.slug}" (it ran before Keel 0.3). Total: $${s.costUsd.toFixed(2)}`);
+    const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n)).padStart(7);
+    console.log(c.dim(`${"step".padEnd(12)} ${"cost".padStart(7)} ${"input".padStart(7)} ${"cached".padStart(7)} ${"written".padStart(7)} ${"output".padStart(7)}  hit   turns`));
+    for (const r of runs) {
+      console.log(
+        `${r.step.padEnd(12)} $${r.costUsd.toFixed(2).padStart(6)} ${k(r.input)} ${k(r.cacheRead)} ${k(r.cacheWrite)} ${k(r.output)}  ${pct(cacheHitRate(r)).padStart(4)}  ${String(r.turns).padStart(4)}${r.resumed ? c.dim("  ↺ reused session") : ""}`,
+      );
+    }
+    const t = s.usage ?? ZERO;
+    console.log(c.bold(`${"total".padEnd(12)} $${t.costUsd.toFixed(2).padStart(6)} ${k(t.input)} ${k(t.cacheRead)} ${k(t.cacheWrite)} ${k(t.output)}  ${pct(cacheHitRate(t)).padStart(4)}`));
+    console.log(c.dim("input = uncached input tokens · cached = read from the prompt cache · written = added to the cache"));
   });
 
 program

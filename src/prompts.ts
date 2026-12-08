@@ -18,3 +18,26 @@ export function prompt(root: string, name: string, vars: Record<string, string>)
     return vars[key];
   });
 }
+
+/**
+ * The material a stage works from, always in this order and with the same tags, before the stage's
+ * instructions. A fixed order means consecutive stages share the longest possible prompt prefix,
+ * which is what the prompt cache can reuse.
+ */
+const PARTS = [
+  ["prd", "prd"],
+  ["answers", "questions-and-answers"],
+  ["spec", "spec"],
+  ["impact", "impact-map"],
+  ["sizing", "sizing"],
+  ["design", "design"],
+  ["conventions", "conventions"],
+] as const;
+
+export type ContextParts = Partial<Record<(typeof PARTS)[number][0], string>>;
+
+export function context(parts: ContextParts): string {
+  return PARTS.filter(([key]) => parts[key] !== undefined)
+    .map(([key, tag]) => `<${tag}>\n${String(parts[key]).trim()}\n</${tag}>`)
+    .join("\n\n");
+}

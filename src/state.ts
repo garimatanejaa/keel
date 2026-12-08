@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Usage } from "./usage.js";
 
 /**
  * Everything about a feature lives in .keel/<slug>/ as plain files:
@@ -40,6 +41,13 @@ export interface FeatureState {
   planHashes?: Record<string, string>;
   /** Plan files the person edited before approving. Builder and reviewer are told design.md wins. */
   editedPlanFiles?: string[];
+  /** Agent SDK session per step ("questions", "spec", "map", "size", "design", "build"), for reuse. */
+  sessions?: Record<string, string>;
+  /** Running totals Keel has counted per session id, the baseline when that session is resumed. */
+  sessionTotals?: Record<string, Usage>;
+  /** Cost and tokens for the whole feature, and per run. */
+  usage?: Usage;
+  runs?: Array<{ step: string; at: string; turns: number; resumed: boolean; sessionId?: string } & Usage>;
   nonInteractive?: boolean;
   noMcp?: boolean;
 }

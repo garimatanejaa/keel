@@ -52,7 +52,8 @@ keel approve plan             # the gate: nothing is edited before this
 keel build                    # builder ⇄ reviewer in .keel/worktrees/saved-carts on branch keel/saved-carts
 keel pr                       # Keel pushes the branch and opens the PR
 
-keel status                   # every feature, where it is, and what it cost
+keel status                   # every feature, where it is, what it cost, how much came from cache
+keel cost                     # cost and prompt-cache use for each step of the latest feature
 keel resume                   # pick up after a crash, a budget stop or a closed laptop
 ```
 
@@ -90,6 +91,19 @@ What drives the cost:
 - **Replays** cost the same as a plan, plus a build if you pass `--build`.
 - **The model** (`"model"` in `keel.config.json`).
 
+### Prompt caching
+
+The Agent SDK caches prompts automatically; Keel is built so the cache actually gets hit:
+
+- **Stages share a session.** Questions → spec → map → size → design each fork the previous stage's session, so code an earlier stage read is still in context and comes from the cache instead of being read again. Builder round 2+ continues round 1's session and gets only the review, not the whole plan again.
+- **The reviewer never shares one.** It always starts fresh, so it can't see the builder's reasoning.
+- **Stable prefixes.** Every stage uses the same system prompt, and every prompt puts the shared material first in a fixed order (PRD, answers, spec, impact map, sizing, design, conventions), with the stage's own instructions last.
+- **Measured, not assumed.** Keel records input, cached, cache-written and output tokens for every step. `keel cost` shows them per step and `keel status` shows the cache-hit rate per feature. When a session is resumed, the SDK's totals include the earlier spend, so Keel charges only what each step added.
+
+If a session can't be resumed (another machine, a deleted transcript), Keel starts a fresh one with the full prompt. To turn reuse off: `"cache": { "reuseSessions": false }` in `keel.config.json`.
+
+Note: the Pong numbers above are from Keel 0.2, before session reuse.
+
 **Budgets** stop Keel before it surprises you. When one is hit, Keel stops cleanly and `keel resume` carries on after you raise it:
 
 ```jsonc
@@ -119,6 +133,7 @@ What drives the cost:
     }
   },
   "conventions": "conventions.md",
+  "cache": { "reuseSessions": true },
   "budgets": { "maxTurnsPerStage": 40, "maxBuildTurns": 120, "maxReviewRounds": 3, "maxCostUsd": 15 }
 }
 ```
@@ -174,6 +189,7 @@ src/config.ts     keel.config.json, per-stage MCP selection
 src/state.ts      .keel/<feature>/ files and state.json
 src/replay.ts     replay and scoring
 src/update.ts     update notice and `keel update`
+src/usage.ts      token, cost and cache accounting
 prompts/          stage prompts
 skills/           Claude Code plugin commands (/keel:plan, …)
 .claude-plugin/   plugin + marketplace manifests (this repo is both)

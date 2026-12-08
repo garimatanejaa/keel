@@ -1,14 +1,10 @@
-Size this feature from its impact map. There is no estimation history yet, so ground every size in structure you can point to, not in a guess of hours.
+{{context}}
+
+## Stage: Size. Your role: estimator
+
+Size this feature from the impact map above. There is no estimation history yet, so ground every size in structure you can point to, not in a guess of hours.
 
 {{mcp}}
-
-<spec>
-{{spec}}
-</spec>
-
-<impact-map>
-{{impact}}
-</impact-map>
 
 For each service: a size (S, M or L), the structural reasons (files touched, call sites affected, new contracts, migrations, test effort) and the main risk. You may look at the code to count call sites.
 

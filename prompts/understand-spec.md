@@ -1,14 +1,10 @@
-Turn this PRD and the answers to your questions into a spec the rest of Keel builds from.
+{{context}}
+
+## Stage: Understand (spec). Your role: PRD analyst
+
+Turn the PRD and the answers above into a spec the rest of Keel builds from.
 
 {{mcp}}
-
-<prd>
-{{prd}}
-</prd>
-
-<questions-and-answers>
-{{answers}}
-</questions-and-answers>
 
 Write the spec in markdown with exactly these sections:
 

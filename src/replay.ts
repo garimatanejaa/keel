@@ -5,6 +5,7 @@ import { changedFiles, ensureWorktree, git } from "./git.js";
 import { ImpactMap, normalize, predictedFiles } from "./impact.js";
 import { c, log, setLogFile } from "./log.js";
 import { runBuild, runPlan } from "./pipeline.js";
+import { cacheHitRate } from "./usage.js";
 import { createFeature, featureDir, loadState, readArtifact, saveState, slugify, writeArtifact } from "./state.js";
 
 /**
@@ -107,6 +108,7 @@ export async function runReplay(config: KeelConfig, root: string, opts: ReplayOp
     }
   }
   score.costUsd = state.costUsd;
+  if (state.usage) score.usage = { ...state.usage, cacheHitRate: Number(cacheHitRate(state.usage).toFixed(3)) };
   writeArtifact(root, slug, "score.json", JSON.stringify(score, null, 2));
 
   const files = score.files as Overlap;
@@ -116,6 +118,6 @@ export async function runReplay(config: KeelConfig, root: string, opts: ReplayOp
   console.log(`  impact precision  ${pct(files.precision)}  (${files.hit} of ${files.predicted} predicted files changed)`);
   console.log(`  area recall       ${pct(areas.recall)}  (${areas.hit} of ${areas.actual} top-level folders)`);
   if (score.buildFiles) console.log(`  build file recall ${pct((score.buildFiles as Overlap).recall)}  after ${state.reviewRounds} review round(s)`);
-  console.log(`  cost              $${state.costUsd.toFixed(2)}`);
+  console.log(`  cost              $${state.costUsd.toFixed(2)}${state.usage ? `  (${Math.round(cacheHitRate(state.usage) * 100)}% of input from cache)` : ""}`);
   if (files.missed.length) console.log(c.dim(`  missed: ${files.missed.slice(0, 8).join(", ")}${files.missed.length > 8 ? " …" : ""}`));
 }

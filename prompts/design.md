@@ -1,18 +1,10 @@
+{{context}}
+
+## Stage: Design. Your role: tech designer
+
 Write the technical design the builder will follow. A person approves this before any code is written, so make every decision visible.
 
 {{mcp}}
-
-<spec>
-{{spec}}
-</spec>
-
-<impact-map>
-{{impact}}
-</impact-map>
-
-<sizing>
-{{sizing}}
-</sizing>
 
 Sections:
 

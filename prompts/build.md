@@ -1,32 +1,20 @@
-You are implementing an approved plan in this git worktree. This is round {{round}}.
+{{context}}
+
+## Stage: Build, round {{round}}. Your role: builder
+
+You are implementing the approved plan above in this git worktree.
 
 {{mcp}}
 
 Rules:
+- {{precedence}}
 - Follow the design. If something in it is impossible or wrong, do the closest correct thing and explain it in your final message.
 - Tests first: write or update the tests for each acceptance criterion, then the code.
 - Before writing any helper, search for an existing one and reuse it. If one almost fits, generalise it in place and keep its existing callers working; don't write a parallel copy.
-- Never edit the PRD or anything under a `prds/` folder. Keel blocks it anyway.
-- {{precedence}}
-- Follow the conventions below and the style of the surrounding code.
+- Follow the conventions above and the style of the surrounding code.
 - Run the tests with `{{testCommand}}` and fix failures.
 - Stay inside this worktree. Don't commit, push or open PRs; Keel does that after review.
-
-<spec>
-{{spec}}
-</spec>
-
-<impact-map>
-{{impact}}
-</impact-map>
-
-<design>
-{{design}}
-</design>
-
-<conventions>
-{{conventions}}
-</conventions>
+- Never edit the PRD or anything under a `prds/` folder. Keel blocks it anyway.
 
 <review-issues-to-fix>
 {{issues}}

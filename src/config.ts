@@ -41,6 +41,13 @@ const Config = z.object({
   }),
   mcpServers: z.record(z.string(), McpServer).default({}),
   conventions: z.string().default("conventions.md"),
+  cache: z
+    .object({
+      // Continue the previous stage's session (Map → Size → Design, builder rounds), so files
+      // already read are served from the prompt cache instead of read again.
+      reuseSessions: z.boolean().default(true),
+    })
+    .prefault({}),
   budgets: z
     .object({
       maxTurnsPerStage: z.number().int().positive().default(40),

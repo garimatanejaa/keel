@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { guard, extractJson, stripJson } from "../dist/agent.js";
 import { ImpactMap, predictedFiles } from "../dist/impact.js";
 import { newer } from "../dist/update.js";
+import { add, cacheHitRate, delta, fromResult, ZERO } from "../dist/usage.js";
+import { context } from "../dist/prompts.js";
 import { approvePlan } from "../dist/pipeline.js";
 import { createFeature, featureDir, loadState, slugify } from "../dist/state.js";
 
@@ -61,22 +63,25 @@ test("impact map: schema defaults and predicted files are normalised and unique"
 });
 
 test("every prompt only uses variables Keel provides", () => {
-  const shared = ["mcp"];
   const provided = {
-    "understand-questions": ["prd"],
-    "understand-spec": ["prd", "answers"],
-    map: ["spec"],
-    size: ["spec", "impact"],
-    design: ["spec", "impact", "sizing"],
-    build: ["spec", "impact", "design", "conventions", "precedence", "round", "issues", "testCommand"],
-    review: ["spec", "impact", "design", "conventions", "precedence", "diff", "checks"],
+    "understand-questions": ["context", "mcp"],
+    "understand-spec": ["context", "mcp"],
+    map: ["context", "mcp"],
+    size: ["context", "mcp"],
+    design: ["context", "mcp"],
+    build: ["context", "mcp", "precedence", "round", "issues", "testCommand"],
+    "build-followup": ["precedence", "round", "issues", "checks", "testCommand"],
+    review: ["context", "mcp", "precedence", "diff", "checks"],
   };
   const dir = new URL("../prompts/", import.meta.url);
   for (const file of readdirSync(dir)) {
     const name = file.replace(/\.md$/, "");
     assert.ok(provided[name], `unexpected prompt ${file}`);
-    const used = [...readFileSync(new URL(file, dir), "utf8").matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]);
-    for (const v of used) assert.ok([...shared, ...provided[name]].includes(v), `${file} uses {{${v}}}`);
+    const text = readFileSync(new URL(file, dir), "utf8");
+    const used = [...text.matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]);
+    for (const v of used) assert.ok(provided[name].includes(v), `${file} uses {{${v}}}`);
+    // Shared material first, instructions after: the longest stable prefix for the prompt cache.
+    if (used.includes("context")) assert.ok(text.startsWith("{{context}}"), `${file} must start with {{context}}`);
   }
 });
 
@@ -124,4 +129,26 @@ test("plugin: manifest version matches package.json and every skill is user-invo
     assert.match(md, new RegExp(`^---\\nname: ${name}\\n`), `${name}/SKILL.md frontmatter`);
     assert.match(md, /disable-model-invocation: true/, `${name} must only run when the user asks`);
   }
+});
+
+test("usage: totals come from modelUsage, and a resumed session is only charged what it added", () => {
+  const t = fromResult({
+    total_cost_usd: 0.5,
+    modelUsage: {
+      a: { inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 900, cacheCreationInputTokens: 50, costUSD: 0.4 },
+      b: { inputTokens: 20, outputTokens: 5, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.1 },
+    },
+  });
+  assert.deepEqual(t, { costUsd: 0.5, input: 120, output: 15, cacheRead: 900, cacheWrite: 50 });
+  const base = { costUsd: 0.3, input: 100, output: 10, cacheRead: 400, cacheWrite: 50 };
+  assert.deepEqual(delta(t, base), { costUsd: 0.2, input: 20, output: 5, cacheRead: 500, cacheWrite: 0 });
+  // Totals lower than the baseline: the SDK had no saved totals, so everything is new spend.
+  assert.deepEqual(delta(base, t), base);
+  assert.equal(cacheHitRate({ ...ZERO, input: 100, cacheRead: 300 }), 0.75);
+  assert.deepEqual(add(ZERO, base), base);
+});
+
+test("context: shared material always comes in the same order", () => {
+  const out = context({ design: "D", prd: "P", spec: "S" });
+  assert.equal(out, "<prd>\nP\n</prd>\n\n<spec>\nS\n</spec>\n\n<design>\nD\n</design>");
 });

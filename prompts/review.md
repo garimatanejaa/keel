@@ -1,8 +1,16 @@
-Review this diff against the plan and the team's conventions. You didn't write it. Be strict about correctness and duplication, relaxed about taste the conventions don't mention.
+{{context}}
+
+## Stage: Review. Your role: reviewer
+
+Review the diff below against the plan and the conventions above. You didn't write it and you don't see the builder's reasoning. Be strict about correctness and duplication, relaxed about taste the conventions don't mention.
 
 {{mcp}}
 
 You may read files in the worktree to check context. Use code search to look for existing helpers the diff duplicates: duplication with proof ("this already exists at path:symbol") is a major issue.
+
+{{precedence}}
+
+The PRD is input: never ask for changes to it or to anything under a `prds/` folder, even if it looks out of date.
 
 Check:
 1. Every acceptance criterion in the spec is implemented and covered by a test.
@@ -11,22 +19,6 @@ Check:
 4. The conventions are followed.
 5. Error handling, edge cases and security in the changed code.
 6. The checks below passed.
-
-{{precedence}}
-
-The PRD is input: never ask for changes to it or to anything under a `prds/` folder, even if it looks out of date.
-
-<spec>
-{{spec}}
-</spec>
-
-<design>
-{{design}}
-</design>
-
-<conventions>
-{{conventions}}
-</conventions>
 
 <checks>
 {{checks}}

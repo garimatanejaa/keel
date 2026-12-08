@@ -1,10 +1,10 @@
-Work out exactly which code this feature touches. This impact map is checked against the real diff later, so precision matters as much as coverage.
+{{context}}
+
+## Stage: Map. Your role: impact mapper
+
+Work out exactly which code this feature touches. This impact map is checked against the real diff later, so precision matters as much as coverage. If the spec above differs from the PRD, the spec wins.
 
 {{mcp}}
-
-<spec>
-{{spec}}
-</spec>
 
 How to work:
 1. For each user story, find where it enters the code: routes, handlers, consumers, UI screens, jobs.

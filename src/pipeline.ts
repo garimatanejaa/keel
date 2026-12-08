@@ -8,7 +8,8 @@ import { mcpHints, type KeelConfig, type StageName } from "./config.js";
 import { ensureWorktree, git, runCheck, stagedDiff, type CheckResult } from "./git.js";
 import { ImpactMap } from "./impact.js";
 import { c, log } from "./log.js";
-import { prompt } from "./prompts.js";
+import { context, prompt } from "./prompts.js";
+import { add, describe, ZERO } from "./usage.js";
 import {
   featureDir,
   hasArtifact,
@@ -26,14 +27,31 @@ import {
  *   new → understood → mapped → sized → designed ◆ approved → built → pr-open
  */
 
-const SYSTEM = (role: string) =>
-  `You are Keel's ${role}. Keel is a tool that takes a PRD to a reviewed pull request. ` +
-  `Be concrete and cite real files and symbols. Never invent code you have not looked at.`;
+/**
+ * One system prompt for every stage, never varied: a stable prefix is what lets the prompt cache
+ * serve it again. Each stage says its role and task in its own message instead.
+ */
+const SYSTEM =
+  "You are part of Keel, a tool that takes a PRD to a reviewed pull request in stages. " +
+  "Each message says which stage you are doing, what to produce and in what format. " +
+  "Earlier messages in this conversation may come from earlier stages: use what you learned there, " +
+  "but follow the current message's instructions and output format. " +
+  "Be concrete and cite real files and symbols. Never invent code you have not looked at.";
 
 class BudgetExceeded extends Error {}
 
-function charge(config: KeelConfig, state: FeatureState, result: StageResult, root: string) {
-  state.costUsd = Number((state.costUsd + result.costUsd).toFixed(4));
+/** Record what a run cost, remember its session for reuse, and enforce the budget. */
+function charge(config: KeelConfig, state: FeatureState, result: StageResult, root: string, step: string) {
+  if (result.sessionId) {
+    state.sessions = { ...state.sessions, [step]: result.sessionId };
+    state.sessionTotals = { ...state.sessionTotals, [result.sessionId]: result.totals };
+  }
+  state.usage = add(state.usage ?? ZERO, result.usage);
+  state.costUsd = Number(state.usage.costUsd.toFixed(4));
+  state.runs = [
+    ...(state.runs ?? []),
+    { step, at: new Date().toISOString(), turns: result.turns, resumed: result.resumed, sessionId: result.sessionId, ...result.usage },
+  ];
   saveState(root, state);
   if (state.costUsd > config.budgets.maxCostUsd) {
     throw new BudgetExceeded(
@@ -52,28 +70,46 @@ function advance(root: string, state: FeatureState, phase: Phase) {
   saveState(root, state);
 }
 
+/** Where to pick up a session from: its id and the totals already counted for it. */
+function parentSession(config: KeelConfig, state: FeatureState, step: string | undefined) {
+  const id = step && config.cache.reuseSessions ? state.sessions?.[step] : undefined;
+  return id ? { resume: id, fork: true, baseline: state.sessionTotals?.[id] } : {};
+}
+
+function logRun(result: StageResult) {
+  log.step(c.dim(`${result.turns} turns · ${describe(result.usage)}${result.resumed ? " · continued the previous stage's session" : ""}`));
+}
+
+/**
+ * One planning stage. Each forks the previous stage's session (questions → spec → map → size →
+ * design), so code the earlier stages read is still in context and served from the cache.
+ * Forking, not continuing, keeps each stage's own session intact for a rerun.
+ */
 async function stage(
+  step: string,
   name: StageName,
+  parent: string | undefined,
   config: KeelConfig,
   state: FeatureState,
   root: string,
   role: string,
   promptName: string,
-  vars: Record<string, string>,
+  parts: Parameters<typeof context>[0],
 ) {
   log.stage(name, role);
   const result = await runStage({
     stage: name,
     config,
-    system: SYSTEM(role),
-    prompt: prompt(root, promptName, { ...vars, mcp: mcpHints(config, name, { noMcp: state.noMcp }) }),
+    system: SYSTEM,
+    prompt: prompt(root, promptName, { context: context(parts), mcp: mcpHints(config, name, { noMcp: state.noMcp }) }),
     cwd: state.repoPath,
     access: "read",
     noMcp: state.noMcp,
+    ...parentSession(config, state, parent),
   });
   requireOk(name, result);
-  charge(config, state, result, root);
-  log.step(c.dim(`${result.turns} turns · $${result.costUsd.toFixed(2)}`));
+  charge(config, state, result, root, step);
+  logRun(result);
   return result.text;
 }
 
@@ -128,7 +164,7 @@ async function askQuestions(questions: Question[]): Promise<string> {
 
 async function writeSpec(config: KeelConfig, state: FeatureState, root: string, prd: string, answers: string) {
   writeArtifact(root, state.slug, "questions.md", `# Questions\n\n${answers}`);
-  const spec = await stage("understand", config, state, root, "PRD analyst", "understand-spec", { prd, answers });
+  const spec = await stage("spec", "understand", "questions", config, state, root, "PRD analyst", "understand-spec", { prd, answers });
   writePlan(root, state, "spec.md", spec);
   advance(root, state, "understood");
 }
@@ -152,7 +188,7 @@ export async function runPlan(config: KeelConfig, state: FeatureState, root: str
   const prd = readArtifact(root, state.slug, "prd.md");
   try {
     if (state.phase === "new") {
-      const raw = await stage("understand", config, state, root, "PRD analyst", "understand-questions", { prd });
+      const raw = await stage("questions", "understand", undefined, config, state, root, "PRD analyst", "understand-questions", { prd });
       const questions = extractJson<{ questions: Question[] }>(raw).questions ?? [];
       writeArtifact(root, state.slug, "questions.json", JSON.stringify(questions, null, 2));
       if (questions.length > 0 && !state.nonInteractive && !process.stdin.isTTY) {
@@ -173,7 +209,7 @@ export async function runPlan(config: KeelConfig, state: FeatureState, root: str
     const spec = () => readArtifact(root, state.slug, "spec.md");
 
     if (state.phase === "understood") {
-      const raw = await stage("map", config, state, root, "impact mapper", "map", { spec: spec() });
+      const raw = await stage("map", "map", "spec", config, state, root, "impact mapper", "map", { prd, spec: spec() });
       const map = ImpactMap.parse(extractJson(raw));
       writePlan(root, state, "impact-map.md", stripJson(raw));
       writePlan(root, state, "impact-map.json", JSON.stringify(map, null, 2));
@@ -184,13 +220,14 @@ export async function runPlan(config: KeelConfig, state: FeatureState, root: str
     const impact = () => readArtifact(root, state.slug, "impact-map.md") + "\n\n```json\n" + readArtifact(root, state.slug, "impact-map.json") + "```";
 
     if (state.phase === "mapped") {
-      const sizing = await stage("size", config, state, root, "estimator", "size", { spec: spec(), impact: impact() });
+      const sizing = await stage("size", "size", "map", config, state, root, "estimator", "size", { prd, spec: spec(), impact: impact() });
       writePlan(root, state, "sizing.md", sizing);
       advance(root, state, "sized");
     }
 
     if (state.phase === "sized") {
-      const design = await stage("design", config, state, root, "tech designer", "design", {
+      const design = await stage("design", "design", "size", config, state, root, "tech designer", "design", {
+        prd,
         spec: spec(),
         impact: impact(),
         sizing: readArtifact(root, state.slug, "sizing.md"),
@@ -201,7 +238,7 @@ export async function runPlan(config: KeelConfig, state: FeatureState, root: str
 
     if (state.phase === "designed") {
       const dir = featureDir(root, state.slug);
-      log.gate(`Plan ready in ${c.bold(dir)}`);
+      log.gate(`Plan ready in ${c.bold(dir)}  ${c.dim(`(${describe(state.usage ?? ZERO)})`)}`);
       console.log(`  Review spec.md, impact-map.md, sizing.md and design.md. Edit anything you disagree with.`);
       console.log(`  Then run ${c.teal(`keel approve plan ${state.slug}`)} and ${c.teal(`keel build ${state.slug}`)}.`);
     }
@@ -287,31 +324,44 @@ export async function runBuild(config: KeelConfig, state: FeatureState, root: st
   const protectedPaths = state.prdSource ? [join(worktree, state.prdSource)] : [];
 
   let review: Review | null = null;
+  let lastChecks = "_No checks have run yet._";
   try {
     for (let round = state.reviewRounds + 1; round <= config.budgets.maxReviewRounds; round++) {
       log.stage(`builder · round ${round}`);
+      const testCommand = config.repo.testCommand ?? "(none configured)";
+      const fullPrompt = prompt(root, "build", {
+        context: context(plan),
+        precedence: plan.precedence,
+        round: String(round),
+        issues: formatIssues(review),
+        testCommand,
+        mcp: mcpHints(config, "build", { noMcp: state.noMcp }),
+      });
+      // Round 2+ continues the builder's own session: it keeps what it read and built, and the
+      // plan is already in its (cached) context, so it only needs the review.
+      const previous = round > 1 && config.cache.reuseSessions ? state.sessions?.build : undefined;
       const built = await runStage({
         stage: "build",
         config,
-        system: SYSTEM("builder"),
-        prompt: prompt(root, "build", {
-          ...plan,
-          round: String(round),
-          issues: formatIssues(review),
-          testCommand: config.repo.testCommand ?? "(none configured)",
-          mcp: mcpHints(config, "build", { noMcp: state.noMcp }),
-        }),
+        system: SYSTEM,
+        prompt: previous
+          ? prompt(root, "build-followup", { round: String(round), issues: formatIssues(review), checks: lastChecks, precedence: plan.precedence, testCommand })
+          : fullPrompt,
+        freshPrompt: fullPrompt,
+        ...(previous ? { resume: previous, fork: false, baseline: state.sessionTotals?.[previous] } : {}),
         cwd: worktree,
         access: "build",
         maxTurns: config.budgets.maxBuildTurns,
         noMcp: state.noMcp,
         protectedPaths,
       });
-      charge(config, state, built, root);
+      charge(config, state, built, root, "build");
+      logRun(built);
       if (!built.ok) log.warn(`Builder stopped early (${built.error}). Reviewing what it has so far.`);
 
       const checks = [runCheck(worktree, config.repo.lintCommand), runCheck(worktree, config.repo.testCommand)];
       const checksPassed = checks.every((r) => r === null || r.ok);
+      lastChecks = formatChecks(checks);
       log.step(`checks: ${checksPassed ? c.green("passed") : c.red("failed")}`);
       const { diff, files } = stagedDiff(worktree, state.baseRef);
       if (files.length === 0) throw new Error("The builder made no changes. Check the plan and run `keel build` again.");
@@ -320,11 +370,13 @@ export async function runBuild(config: KeelConfig, state: FeatureState, root: st
       const reviewed = await runStage({
         stage: "review",
         config,
-        system: SYSTEM("reviewer. You did not write this code and you do not see the builder's reasoning"),
+        // Always a fresh session: the reviewer must never see the builder's reasoning.
+        system: SYSTEM,
         prompt: prompt(root, "review", {
-          ...plan,
+          context: context(plan),
+          precedence: plan.precedence,
           diff: diff.length > 120_000 ? diff.slice(0, 120_000) + "\n…(diff truncated)" : diff,
-          checks: formatChecks(checks),
+          checks: lastChecks,
           mcp: mcpHints(config, "review", { noMcp: state.noMcp }),
         }),
         cwd: worktree,
@@ -332,7 +384,8 @@ export async function runBuild(config: KeelConfig, state: FeatureState, root: st
         noMcp: state.noMcp,
       });
       requireOk("review", reviewed);
-      charge(config, state, reviewed, root);
+      charge(config, state, reviewed, root, `review-${round}`);
+      logRun(reviewed);
       review = extractJson<Review>(reviewed.text);
       writeArtifact(root, state.slug, `review-${round}.json`, JSON.stringify(review, null, 2));
       state.reviewRounds = round;
@@ -344,7 +397,7 @@ export async function runBuild(config: KeelConfig, state: FeatureState, root: st
       if (review.verdict === "pass" && checksPassed) {
         git(worktree, ["commit", "-m", `feat: ${state.title ?? state.slug}\n\nPlanned and built by Keel. Plan: .keel/${state.slug}/`]);
         advance(root, state, "built");
-        log.ok(`Built and reviewed on ${c.bold(branch)} after ${round} round(s), $${state.costUsd.toFixed(2)} so far.`);
+        log.ok(`Built and reviewed on ${c.bold(branch)} after ${round} round(s): ${describe(state.usage ?? ZERO)} so far.`);
         log.gate(`Look at the branch, then run ${c.teal(`keel pr ${state.slug}`)} to push it and open the PR.`);
         return;
       }
