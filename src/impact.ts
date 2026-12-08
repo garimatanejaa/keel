@@ -36,3 +36,42 @@ export function predictedFiles(map: ImpactMap): string[] {
 export function normalize(file: string) {
   return file.replace(/^\.\//, "").replace(/\\/g, "/");
 }
+
+/** The file list the Design stage ends with. */
+export const DesignFiles = z.object({
+  files: z.array(
+    z.object({
+      file: z.string(),
+      kind: z.enum(["add", "modify", "delete"]),
+      reason: z.string().default(""),
+    }),
+  ),
+});
+export type DesignFiles = z.infer<typeof DesignFiles>;
+
+export const ADDED_BY_DESIGN = "added by design";
+
+/**
+ * Design can plan changes the Map stage didn't (e.g. generalising a helper in another file).
+ * Fold those into the impact map, so the plan and its replay score agree with what gets built.
+ * Files the map lists but the design doesn't mention are reported, never removed.
+ */
+export function mergeDesignFiles(map: ImpactMap, design: DesignFiles["files"]) {
+  const known = new Set(predictedFiles(map));
+  const added = design.filter((d) => !known.has(normalize(d.file)));
+  const mentioned = new Set(design.map((d) => normalize(d.file)));
+  const notInDesign = [...known].filter((f) => !mentioned.has(f));
+  if (added.length === 0) return { map, added: [] as string[], notInDesign };
+
+  const seen = new Set<string>();
+  const changes = added
+    .filter((d) => !seen.has(normalize(d.file)) && seen.add(normalize(d.file)))
+    .map((d) => ({ file: normalize(d.file), kind: d.kind, reason: d.reason || "planned in design.md", evidence: "design.md" }));
+  const others = map.services.filter((s) => s.name !== ADDED_BY_DESIGN);
+  const existing = map.services.find((s) => s.name === ADDED_BY_DESIGN)?.changes ?? [];
+  return {
+    map: { ...map, services: [...others, { name: ADDED_BY_DESIGN, changes: [...existing, ...changes] }] },
+    added: changes.map((c) => c.file),
+    notInDesign,
+  };
+}

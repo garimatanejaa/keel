@@ -65,6 +65,8 @@ keel resume                   # pick up after a crash, a budget stop or a closed
 
 The plan files are plain markdown: edit them before `keel approve plan`. At the gate Keel notices which files you changed, and the builder and reviewer are told that `design.md` is the final word wherever it disagrees with `spec.md` or the impact map. If you edit `impact-map.md`, update `impact-map.json` too: replay scores the JSON.
 
+The design can plan changes the map didn't, such as generalising a helper in another file. Keel adds those files to the impact map itself, under **Added by design**, so the map always matches what will be built and replay scores stay fair. Files the map lists but the design never mentions are pointed out at the end of planning, not removed.
+
 ## What it costs
 
 Keel runs on the Agent SDK, which reports the cost of every stage. Keel adds it up per feature and shows it as it goes, in `state.json` and in `keel status`. The figures are what the SDK reports as `total_cost_usd`, worked out at API prices; if your SDK credentials bill differently, your actual charge may differ.

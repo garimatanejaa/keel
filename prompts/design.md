@@ -22,4 +22,8 @@ Which acceptance criterion each test covers.
 ## Rollout and rollback
 Flags, ordering, and how to undo it safely.
 
-Markdown only, no preamble.
+Markdown, no preamble. End with exactly one JSON block listing every file this design will add, change or delete, including tests and any file not in the impact map (for example a helper you generalise). Paths are relative to the repo root.
+
+```json
+{ "files": [ { "file": "src/games/shared.js", "kind": "modify", "reason": "generalise createPaddle with an axis option" } ] }
+```

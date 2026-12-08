@@ -6,7 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { extractJson, runStage, stripJson, type StageResult } from "./agent.js";
 import { mcpHints, type KeelConfig, type StageName } from "./config.js";
 import { ensureWorktree, git, runCheck, stagedDiff, type CheckResult } from "./git.js";
-import { ImpactMap } from "./impact.js";
+import { DesignFiles, ImpactMap, mergeDesignFiles } from "./impact.js";
 import { c, log } from "./log.js";
 import { context, prompt } from "./prompts.js";
 import { add, describe, ZERO } from "./usage.js";
@@ -232,7 +232,8 @@ export async function runPlan(config: KeelConfig, state: FeatureState, root: str
         impact: impact(),
         sizing: readArtifact(root, state.slug, "sizing.md"),
       });
-      writePlan(root, state, "design.md", design);
+      writePlan(root, state, "design.md", stripJson(design));
+      reconcileImpactMap(root, state, design);
       advance(root, state, "designed");
     }
 
@@ -246,6 +247,27 @@ export async function runPlan(config: KeelConfig, state: FeatureState, root: str
     if (e instanceof BudgetExceeded) log.warn(e.message);
     else throw e;
   }
+}
+
+/** Add files the design plans to change but the impact map doesn't list, in both .json and .md. */
+function reconcileImpactMap(root: string, state: FeatureState, designAnswer: string) {
+  let files: DesignFiles["files"];
+  try {
+    files = DesignFiles.parse(extractJson(designAnswer)).files;
+  } catch {
+    log.warn("The design didn't end with its file list, so impact-map.json may miss files the design adds. Check it before approving.");
+    return;
+  }
+  const current = ImpactMap.parse(JSON.parse(readArtifact(root, state.slug, "impact-map.json")));
+  const { map, added, notInDesign } = mergeDesignFiles(current, files);
+  if (added.length) {
+    writePlan(root, state, "impact-map.json", JSON.stringify(map, null, 2));
+    const md = readArtifact(root, state.slug, "impact-map.md");
+    const lines = added.map((f) => `- \`${f}\`: ${files.find((d) => d.file.replace(/^\.\//, "") === f)?.reason || "see design.md"}`);
+    writePlan(root, state, "impact-map.md", `${md.trimEnd()}\n\n## Added by design\n\nThe design plans these changes too; they weren't in the map above.\n\n${lines.join("\n")}\n`);
+    log.step(`Design adds ${added.length} file(s) to the impact map: ${added.join(", ")}`);
+  }
+  if (notInDesign.length) log.step(c.dim(`In the impact map but not in the design: ${notInDesign.join(", ")}`));
 }
 
 export function approvePlan(root: string, state: FeatureState) {

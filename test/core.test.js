@@ -6,7 +6,7 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { guard, extractJson, stripJson } from "../dist/agent.js";
-import { ImpactMap, predictedFiles } from "../dist/impact.js";
+import { ADDED_BY_DESIGN, ImpactMap, mergeDesignFiles, predictedFiles } from "../dist/impact.js";
 import { newer } from "../dist/update.js";
 import { add, cacheHitRate, delta, fromResult, ZERO } from "../dist/usage.js";
 import { context } from "../dist/prompts.js";
@@ -151,4 +151,23 @@ test("usage: totals come from modelUsage, and a resumed session is only charged 
 test("context: shared material always comes in the same order", () => {
   const out = context({ design: "D", prd: "P", spec: "S" });
   assert.equal(out, "<prd>\nP\n</prd>\n\n<spec>\nS\n</spec>\n\n<design>\nD\n</design>");
+});
+
+test("design files: extras join the impact map, nothing is removed, duplicates are ignored", () => {
+  const map = ImpactMap.parse({
+    summary: "s",
+    services: [{ name: "games", changes: [{ file: "src/games/pong.js", kind: "add", reason: "r" }, { file: "src/keys.js", kind: "modify", reason: "r" }] }],
+  });
+  const { map: merged, added, notInDesign } = mergeDesignFiles(map, [
+    { file: "./src/games/pong.js", kind: "add", reason: "" },
+    { file: "src/games/shared.js", kind: "modify", reason: "generalise createPaddle" },
+    { file: "src/games/shared.js", kind: "modify", reason: "dup" },
+  ]);
+  assert.deepEqual(added, ["src/games/shared.js"]);
+  assert.deepEqual(notInDesign, ["src/keys.js"], "reported, but still in the map");
+  assert.deepEqual(predictedFiles(merged), ["src/games/pong.js", "src/keys.js", "src/games/shared.js"]);
+  const extra = merged.services.find((s) => s.name === ADDED_BY_DESIGN).changes;
+  assert.deepEqual(extra, [{ file: "src/games/shared.js", kind: "modify", reason: "generalise createPaddle", evidence: "design.md" }]);
+  // Nothing new: the map comes back unchanged.
+  assert.equal(mergeDesignFiles(map, [{ file: "src/keys.js", kind: "modify", reason: "" }]).map, map);
 });

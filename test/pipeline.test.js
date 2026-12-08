@@ -36,7 +36,9 @@ function fakeAgent({ resumable = true } = {}) {
       ? '```json\n{ "questions": [] }\n```'
       : prompt.includes("Stage: Map")
         ? "## Impact\nsrc/a.js\n\n```json\n" + JSON.stringify(MAP) + "\n```"
-        : "# Output\nok";
+        : prompt.includes("Stage: Design")
+          ? "# Design\nok\n\n```json\n" + JSON.stringify({ files: [{ file: "src/a.js", kind: "modify", reason: "r" }, { file: "src/shared.js", kind: "modify", reason: "generalise a helper" }] }) + "\n```"
+          : "# Output\nok";
     return (async function* () {
       yield { type: "system", subtype: "init", session_id: id };
       yield {
@@ -184,4 +186,25 @@ test("build: round 2 continues the builder's session with a short prompt; the re
   assert.ok(builds[1].prompt.includes("fix"), "with the review issues");
   assert.ok(reviewsCalls.every((c) => c.options.resume === undefined), "the reviewer never sees the builder's session");
   assert.equal(saved.costUsd, 0.4, "2 builds + 2 reviews, nothing counted twice");
+});
+
+test("design: files it adds land in impact-map.json and .md, and don't count as the person's edits", async () => {
+  const { root, config, state } = setup();
+  const { fake } = fakeAgent();
+  setQueryForTests(fake);
+  try {
+    await runPlan(config, state, root);
+  } finally {
+    setQueryForTests(null);
+  }
+  const dir = featureDir(root, "demo");
+  const map = JSON.parse(readFileSync(join(dir, "impact-map.json"), "utf8"));
+  const files = map.services.flatMap((s) => s.changes.map((c) => c.file));
+  assert.deepEqual(files, ["src/a.js", "src/shared.js"]);
+  assert.match(readFileSync(join(dir, "impact-map.md"), "utf8"), /## Added by design[\s\S]*src\/shared\.js/);
+  const design = readFileSync(join(dir, "design.md"), "utf8");
+  assert.ok(!design.includes("```json"), "the file list is kept out of design.md");
+  const { approvePlan } = await import("../dist/pipeline.js");
+  approvePlan(root, loadState(root, "demo"));
+  assert.deepEqual(loadState(root, "demo").editedPlanFiles, [], "Keel's own merge isn't mistaken for a person's edit");
 });
