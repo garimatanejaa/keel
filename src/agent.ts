@@ -1,27 +1,23 @@
-import { query as sdkQuery, type HookCallback } from "@anthropic-ai/claude-agent-sdk";
-import { isAbsolute, relative, resolve } from "node:path";
-import { mcpServersFor, type KeelConfig, type StageName } from "./config.js";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { isStepCount, ToolLoopAgent, type ModelMessage, type ToolSet } from "ai";
+import { mcpServersFor, modelFor, type KeelConfig, type StageName } from "./config.js";
 import { c, log } from "./log.js";
-import { delta, fromResult, ZERO, type Usage } from "./usage.js";
+import { connectMcp } from "./mcp.js";
+import { cacheOptions, priceFor, resolveModel } from "./models.js";
+import { localTools, type Access } from "./tools.js";
+import { add, fromTokens, ZERO, type Usage } from "./usage.js";
 
 /**
- * One Keel stage = one Agent SDK query().
+ * One Keel stage = one tool loop on Vercel's AI SDK (ToolLoopAgent), on whichever model the run uses.
  * Keel decides which tools a stage gets; the model never decides that itself.
  *
  *   read   — planning stages and the reviewer: look, never touch
  *   build  — the builder: may edit files and run commands inside its worktree only
  */
-export type Access = "read" | "build";
-
-/** The SDK's query(). Swappable only so tests can drive the pipeline with a fake agent. */
-let query: typeof sdkQuery = sdkQuery;
-export function setQueryForTests(fake: typeof sdkQuery | null) {
-  query = fake ?? sdkQuery;
-}
-
-const READ_TOOLS = ["Read", "Grep", "Glob"];
-const BUILD_TOOLS = [...READ_TOOLS, "Edit", "Write", "Bash"];
-const ALWAYS_OFF = ["WebFetch", "WebSearch", "Task", "NotebookEdit"];
+export type { Access } from "./tools.js";
+export { checkToolUse } from "./tools.js";
 
 export interface StageRun {
   stage: StageName;
@@ -35,13 +31,12 @@ export interface StageRun {
   /** Absolute paths no tool may edit, whatever the stage (e.g. the PRD). */
   protectedPaths?: string[];
   /**
-   * Session reuse: continue (or fork) an earlier session so the files it already read sit in the
-   * prompt cache instead of being read again. Sessions are stored per working folder, so only
-   * resume one that ran in the same `cwd`.
+   * Session reuse: continue (or fork) an earlier session, so the conversation it had (the files it
+   * already read) is sent again as a cacheable prefix instead of being read again.
    */
   resume?: string;
   fork?: boolean;
-  /** Totals Keel already counted for the session being resumed, so they aren't charged twice. */
+  /** Totals Keel already counted for the session being resumed: the start of its running totals. */
   baseline?: Usage;
   /** The prompt to use if the session can't be resumed and Keel starts a fresh one instead. */
   freshPrompt?: string;
@@ -59,52 +54,30 @@ export interface StageResult {
   /** True when an earlier session was continued or forked. */
   resumed: boolean;
   turns: number;
+  /** The model the stage ran on, "<provider>:<model>". */
+  model: string;
   error?: string;
 }
 
-/** Commands an agent must never run. Keel itself pushes and opens PRs, after you say so. */
-const FORBIDDEN_COMMANDS: Array<[RegExp, string]> = [
-  [/\bgit\s+push\b/, "Agents never push. Keel pushes the branch when you run `keel pr`."],
-  [/\bgit\s+(merge|rebase|cherry-pick)\b/, "Agents don't rewrite or merge history."],
-  [/\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--?\s|branch\s+-D|remote|worktree)\b/, "Destructive git commands are blocked."],
-  [/\bgit\s+commit\b/, "Keel commits once the reviewer passes. Leave changes uncommitted."],
-  [/\bgh\s+(pr|release|repo)\b/, "Only Keel talks to GitHub."],
-  [/\brm\s+-[a-z]*r[a-z]*f?\s+(\/|~|\$HOME|\.\.)/, "Recursive deletes outside the worktree are blocked."],
-  [/\b(sudo|ssh|scp)\b/, "Not allowed inside a Keel build."],
-];
+// ─── Sessions: a stage's conversation, kept as plain JSON in .keel/sessions/ ───
 
-export function guard(cwd: string, access: Access, protectedPaths: string[] = []): HookCallback {
-  const locked = new Set(protectedPaths.map((p) => resolve(p)));
-  return async (input) => {
-    if (input.hook_event_name !== "PreToolUse") return {};
-    const deny = (reason: string) => {
-      log.tool(c.amber(`blocked: ${reason}`));
-      return {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse" as const,
-          permissionDecision: "deny" as const,
-          permissionDecisionReason: reason,
-        },
-      };
-    };
-    const toolInput = (input.tool_input ?? {}) as Record<string, unknown>;
+interface SavedSession {
+  id: string;
+  model: string;
+  messages: ModelMessage[];
+}
 
-    if (access === "read" && ["Edit", "Write", "Bash", "MultiEdit"].includes(input.tool_name)) {
-      return deny("This stage is read-only.");
-    }
-    if (input.tool_name === "Bash") {
-      const cmd = String(toolInput.command ?? "");
-      for (const [pattern, reason] of FORBIDDEN_COMMANDS) if (pattern.test(cmd)) return deny(reason);
-    }
-    if (["Edit", "Write", "MultiEdit"].includes(input.tool_name)) {
-      const target = String(toolInput.file_path ?? "");
-      const abs = isAbsolute(target) ? target : resolve(cwd, target);
-      const rel = relative(cwd, abs);
-      if (rel.startsWith("..") || isAbsolute(rel)) return deny(`Edits must stay inside the worktree (${cwd}).`);
-      if (locked.has(abs)) return deny("The PRD is input to Keel, never something to change.");
-    }
-    return {};
-  };
+const sessionFile = (root: string, id: string) => join(root, ".keel", "sessions", `${id}.json`);
+
+function loadSession(root: string, id: string): SavedSession | null {
+  const file = sessionFile(root, id);
+  if (!/^[\w-]+$/.test(id) || !existsSync(file)) return null;
+  return JSON.parse(readFileSync(file, "utf8")) as SavedSession;
+}
+
+function saveSession(root: string, session: SavedSession) {
+  mkdirSync(join(root, ".keel", "sessions"), { recursive: true });
+  writeFileSync(sessionFile(root, session.id), JSON.stringify(session));
 }
 
 function describeToolUse(name: string, input: Record<string, unknown>): string {
@@ -113,9 +86,27 @@ function describeToolUse(name: string, input: Record<string, unknown>): string {
   return short ? `${name} ${short}` : name;
 }
 
+/** Name each tool call in the log as it runs, so a "blocked" line lands right under its call. */
+function logged(tools: ToolSet): ToolSet {
+  const out: ToolSet = {};
+  for (const [name, t] of Object.entries(tools)) {
+    const execute = t.execute;
+    out[name] = execute
+      ? {
+          ...t,
+          execute: (input: unknown, options: Parameters<typeof execute>[1]) => {
+            log.tool(describeToolUse(name, (input ?? {}) as Record<string, unknown>));
+            return execute(input, options);
+          },
+        }
+      : t;
+  }
+  return out;
+}
+
 /**
- * Run a stage. If it was meant to resume a session that can't be found (deleted transcript,
- * another machine), start a fresh session with the full prompt instead of failing.
+ * Run a stage. If it was meant to resume a session that can't be used (deleted, another machine,
+ * another model, or the provider refused the history), start a fresh session with the full prompt.
  */
 export async function runStage(run: StageRun): Promise<StageResult> {
   if (!run.resume) return runOnce(run);
@@ -129,53 +120,72 @@ export async function runStage(run: StageRun): Promise<StageResult> {
   return runOnce({ ...run, resume: undefined, fork: undefined, baseline: undefined, prompt: run.freshPrompt ?? run.prompt });
 }
 
+const warnedNoPrice = new Set<string>();
+
 async function runOnce(run: StageRun): Promise<StageResult> {
-  const mcpServers = mcpServersFor(run.config, run.stage, { noMcp: run.noMcp });
-  const mcpWildcards = Object.keys(mcpServers).map((n) => `mcp__${n}__*`);
-  const tools = run.access === "build" ? BUILD_TOOLS : READ_TOOLS;
-  const disallowed = run.access === "build" ? ALWAYS_OFF : [...ALWAYS_OFF, "Edit", "Write", "Bash", "MultiEdit"];
-  const maxTurns = run.maxTurns ?? run.config.budgets.maxTurnsPerStage;
+  const resolved = resolveModel(modelFor(run.config));
+  const root = run.config.root;
 
-  let text = "";
-  let totals: Usage = ZERO;
-  let sessionId: string | undefined;
-  let turns = 0;
-  let error: string | undefined;
-
-  const stream = query({
-    prompt: run.prompt,
-    options: {
-      cwd: run.cwd,
-      model: run.config.model,
-      systemPrompt: run.system,
-      allowedTools: [...tools, ...mcpWildcards],
-      disallowedTools: disallowed,
-      // Typed loosely: Keel's config mirrors the SDK's server shapes after stripping its own hints.
-      mcpServers: mcpServers as never,
-      maxTurns,
-      tools,
-      permissionMode: run.access === "build" ? "acceptEdits" : "default",
-      hooks: { PreToolUse: [{ hooks: [guard(run.cwd, run.access, run.protectedPaths)] }] },
-      ...(run.resume ? { resume: run.resume, forkSession: Boolean(run.fork) } : {}),
-    },
-  });
-
-  for await (const message of stream) {
-    if ("session_id" in message && typeof message.session_id === "string") sessionId = message.session_id;
-    if (message.type === "assistant") {
-      for (const block of message.message.content) {
-        if (block.type === "tool_use") log.tool(describeToolUse(block.name, block.input as Record<string, unknown>));
-      }
-    } else if (message.type === "result") {
-      totals = fromResult(message);
-      turns = message.num_turns ?? 0;
-      if (message.subtype === "success") text = message.result;
-      else error = message.subtype;
-    }
+  let history: ModelMessage[] = [];
+  if (run.resume) {
+    const saved = loadSession(root, run.resume);
+    if (!saved) throw new Error(`no saved session ${run.resume}`);
+    if (saved.model !== resolved.id) throw new Error(`it ran on ${saved.model}, this run uses ${resolved.id}`);
+    history = saved.messages;
   }
 
-  const usage = run.resume ? delta(totals, run.baseline) : totals;
-  return { ok: !error && text.length > 0, text, costUsd: usage.costUsd, usage, totals, sessionId, resumed: Boolean(run.resume), turns, error };
+  const price = priceFor(resolved.id, run.config.pricing);
+  if (!price && !warnedNoPrice.has(resolved.id)) {
+    warnedNoPrice.add(resolved.id);
+    log.warn(
+      `Keel has no price for ${resolved.id}, so costs show as $0 and budgets.maxCostUsd can't stop a run. ` +
+        `Add it under "pricing" in keel.config.json (USD per million tokens).`,
+    );
+  }
+
+  const mcp = await connectMcp(mcpServersFor(run.config, run.stage, { noMcp: run.noMcp }), run.cwd);
+  const tools = logged({ ...mcp.tools, ...localTools(run.cwd, run.access, run.protectedPaths) });
+  const maxTurns = run.maxTurns ?? run.config.budgets.maxTurnsPerStage;
+  const messages: ModelMessage[] = [...history, { role: "user", content: run.prompt }];
+
+  let usage: Usage = ZERO;
+  let turns = 0;
+  let text = "";
+  let error: string | undefined;
+  let sessionId: string | undefined;
+
+  const agent = new ToolLoopAgent({
+    model: resolved.model,
+    instructions: run.system,
+    tools,
+    stopWhen: isStepCount(maxTurns),
+    providerOptions: cacheOptions(resolved.provider),
+  });
+
+  try {
+    const result = await agent.generate({
+      messages,
+      onStepEnd: (step) => {
+        turns++;
+        usage = add(usage, fromTokens(step.usage, price));
+      },
+    });
+    text = result.text;
+    if (result.finishReason === "tool-calls") error = "error_max_turns";
+    else if (result.finishReason === "length") error = "error_max_tokens";
+    else if (!["stop", "other"].includes(result.finishReason)) error = `finish_${result.finishReason}`;
+    // A fork gets its own id so the session it came from stays as it was, for a rerun of that stage.
+    sessionId = run.resume && !run.fork ? run.resume : randomUUID();
+    saveSession(root, { id: sessionId, model: resolved.id, messages: [...messages, ...result.responseMessages] });
+  } catch (e) {
+    error = e instanceof Error ? e.message : String(e);
+    log.warn(c.dim(`${resolved.id}: ${error}`));
+  } finally {
+    await mcp.close();
+  }
+
+  const totals = add(run.resume ? (run.baseline ?? ZERO) : ZERO, usage);
+  return { ok: !error && text.length > 0, text, costUsd: usage.costUsd, usage, totals, sessionId, resumed: Boolean(run.resume), turns, model: resolved.id, error };
 }
 
 /** Pull the last ```json fenced block out of an agent's answer. */

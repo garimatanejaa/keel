@@ -2,7 +2,7 @@
 name: plan
 description: Plan a feature from a PRD with Keel (questions, spec, impact map, sizing, design). Use only when the user runs /keel:plan.
 disable-model-invocation: true
-argument-hint: <path to PRD.md> [--name feature] [--no-mcp]
+argument-hint: <path to PRD.md> [--name feature] [--no-mcp] [--model provider:model]
 allowed-tools: Bash(keel:*), Bash(command -v keel), Bash(tail:*), Bash(cat:*), Read
 ---
 

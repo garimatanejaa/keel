@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_FILE } from "./config.js";
+import { DEFAULT_MODEL } from "./models.js";
 import { git, isGitRepo } from "./git.js";
 import { log } from "./log.js";
 
@@ -26,7 +27,8 @@ export function init(root: string) {
 
   const config = {
     $comment:
-      "Add MCP servers in the same shape as Claude Code's .mcp.json, e.g. \"code\": { \"command\": \"npx\", \"args\": [\"-y\", \"<your-mcp>\"], \"keel\": { \"useFor\": [\"code search\"] } }. With none, Keel uses Read/Grep/Glob.",
+      "Add MCP servers in the same shape as Claude Code's .mcp.json, e.g. \"code\": { \"command\": \"npx\", \"args\": [\"-y\", \"<your-mcp>\"], \"keel\": { \"useFor\": [\"code search\"] } }. With none, Keel uses Read/Grep/Glob. model is \"<provider>:<model>\": anthropic (ANTHROPIC_API_KEY), openai (OPENAI_API_KEY) or google (GOOGLE_GENERATIVE_AI_API_KEY).",
+    model: DEFAULT_MODEL,
     repo: { path: ".", baseBranch, ...(testCommand && { testCommand }), ...(lintCommand && { lintCommand }) },
     mcpServers: {},
     conventions: "conventions.md",

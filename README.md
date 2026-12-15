@@ -2,7 +2,7 @@
 
 PRD in, reviewed pull request out.
 
-Keel is a CLI and Claude Code plugin built on the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/typescript). Give it a PRD: it asks you what's unclear, maps which code changes, sizes and designs the work, then (after you approve the plan) builds it in a git worktree with a separate reviewer agent, and opens the PR when you say so.
+Keel is a CLI and Claude Code plugin built on [Vercel's AI SDK](https://ai-sdk.dev), so it runs on Claude, GPT or Gemini. Give it a PRD: it asks you what's unclear, maps which code changes, sizes and designs the work, then (after you approve the plan) builds it in a git worktree with a separate reviewer agent, and opens the PR when you say so.
 
 ```
 PRD ─▸ Understand ─▸ Map ─▸ Size ─▸ Design ─◆ you approve ─▸ Build ⇄ Review ─▸ commit ─◆ keel pr ─▸ PR
@@ -23,7 +23,7 @@ Or straight from GitHub (it builds itself on install):
 npm i -g github:garimatanejaa/keel
 ```
 
-You need Node 20+, git, the [GitHub CLI](https://cli.github.com/) (`gh`) for `keel pr`, and credentials for the Agent SDK (for example `ANTHROPIC_API_KEY`; see the SDK docs).
+You need Node 22+, git, the [GitHub CLI](https://cli.github.com/) (`gh`) for `keel pr`, and an API key for the model provider you use (see [Pick a model](#pick-a-model)).
 
 **Update:** `keel update` (or re-run the GitHub install above). Keel also tells you, at most once a day, when a newer version is out (set `KEEL_NO_UPDATE_CHECK=1` to turn that off).
 
@@ -57,7 +57,7 @@ keel cost                     # cost and prompt-cache use for each step of the l
 keel resume                   # pick up after a crash, a budget stop or a closed laptop
 ```
 
-- `keel plan --yes` skips the questions and records assumptions instead. `--no-mcp` uses only the built-in tools.
+- `keel plan --yes` skips the questions and records assumptions instead. `--no-mcp` uses only the built-in tools. `--model openai:gpt-6.2-sol` picks the model for this run.
 - Without a terminal (CI, the plugin), `keel plan` stops after writing its questions. Answer with `keel answer <feature> --text "1. … 2. …"` (or `--file`, or `--assume`) and it carries on.
 - Everything Keel prints for a feature also goes to `.keel/<feature>/run.log`.
 
@@ -67,11 +67,32 @@ The plan files are plain markdown: edit them before `keel approve plan`. At the 
 
 The design can plan changes the map didn't, such as generalising a helper in another file. Keel adds those files to the impact map itself, under **Added by design**, so the map always matches what will be built and replay scores stay fair. Files the map lists but the design never mentions are pointed out at the end of planning, not removed.
 
+## Pick a model
+
+Keel talks to every provider through Vercel's AI SDK. A model is written `<provider>:<model>`:
+
+| Provider | Example | API key |
+|---|---|---|
+| Anthropic | `anthropic:claude-sonnet-5-5` (the default) | `ANTHROPIC_API_KEY` |
+| OpenAI | `openai:gpt-6.2-sol` | `OPENAI_API_KEY` |
+| Google | `google:gemini-3.5-flash` | `GOOGLE_GENERATIVE_AI_API_KEY` (or `GEMINI_API_KEY`) |
+
+Set it in `keel.config.json` (`"model": "openai:gpt-6.2-sol"`), with `KEEL_MODEL`, or for one run with `--model` on `plan`, `answer`, `build`, `resume` and `replay`. The flag wins over `KEEL_MODEL`, which wins over the config. You can plan on one model and build on another; a stage that switches model starts a fresh conversation, since one provider can't continue another's. `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and `GOOGLE_GENERATIVE_AI_BASE_URL` point Keel at a proxy or gateway.
+
 ## What it costs
 
-Keel runs on the Agent SDK, which reports the cost of every stage. Keel adds it up per feature and shows it as it goes, in `state.json` and in `keel status`. The figures are what the SDK reports as `total_cost_usd`, worked out at API prices; if your SDK credentials bill differently, your actual charge may differ.
+Keel counts the tokens of every model request (new input, cache reads, cache writes, output) and prices them from its list of standard API prices for the common Claude, GPT and Gemini models. It adds them up per feature and shows them as it goes, in `state.json`, `keel status` and `keel cost`. Prices change and some providers charge more for very long prompts, so treat the figures as estimates. To fix a price or add a model, set it in USD per million tokens:
 
-**A real run: adding Pong as a 10th game to [pocket-box](https://github.com/garimatanejaa/pocket-box)** (a small Node terminal-games repo, about 3,300 lines of JavaScript, no MCP):
+```jsonc
+"pricing": {
+  "openai:gpt-6.2-sol": { "input": 2, "output": 10, "cacheRead": 0.1 },
+  "anthropic:claude-sonnet-5-5": { "input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5 }
+}
+```
+
+For a model with no price, Keel still counts tokens but shows $0 and warns that `budgets.maxCostUsd` can't stop the run.
+
+**A real run on Claude: adding Pong as a 10th game to [pocket-box](https://github.com/garimatanejaa/pocket-box)** (a small Node terminal-games repo, about 3,300 lines of JavaScript, no MCP):
 
 | Step | What happened | Cost |
 |---|---|---|
@@ -91,20 +112,20 @@ What drives the cost:
 - **How much code the agents read.** Bigger codebases mean more reading in Map and Design. A good code-search MCP usually reads less than grepping.
 - **Review rounds.** Each extra builder ⇄ reviewer round costs roughly another build round. Clear conventions and a precise design keep it to one.
 - **Replays** cost the same as a plan, plus a build if you pass `--build`.
-- **The model** (`"model"` in `keel.config.json`).
+- **The model** (see [Pick a model](#pick-a-model)).
 
 ### Prompt caching
 
-The Agent SDK caches prompts automatically; Keel is built so the cache actually gets hit:
+Every provider caches repeated prompt prefixes: OpenAI and Gemini do it on their own, and Keel turns it on for Anthropic. Keel is built so the cache actually gets hit:
 
-- **Stages share a session.** Questions → spec → map → size → design each fork the previous stage's session, so code an earlier stage read is still in context and comes from the cache instead of being read again. Builder round 2+ continues round 1's session and gets only the review, not the whole plan again.
+- **Stages share a session.** Questions → spec → map → size → design each fork the previous stage's session, so code an earlier stage read is still in context and comes from the cache instead of being read again. Builder round 2+ continues round 1's session and gets only the review, not the whole plan again. Sessions are saved as JSON in `.keel/sessions/`.
 - **The reviewer never shares one.** It always starts fresh, so it can't see the builder's reasoning.
 - **Stable prefixes.** Every stage uses the same system prompt, and every prompt puts the shared material first in a fixed order (PRD, answers, spec, impact map, sizing, design, conventions), with the stage's own instructions last.
-- **Measured, not assumed.** Keel records input, cached, cache-written and output tokens for every step. `keel cost` shows them per step and `keel status` shows the cache-hit rate per feature. When a session is resumed, the SDK's totals include the earlier spend, so Keel charges only what each step added.
+- **Measured, not assumed.** Keel records input, cached, cache-written and output tokens for every step. `keel cost` shows them per step and `keel status` shows the cache-hit rate per feature. A resumed session is charged only for the requests it made itself.
 
-If a session can't be resumed (another machine, a deleted transcript), Keel starts a fresh one with the full prompt. To turn reuse off: `"cache": { "reuseSessions": false }` in `keel.config.json`.
+If a session can't be resumed (another machine, a deleted `.keel/sessions/` file, another model, or the provider refuses the history), Keel starts a fresh one with the full prompt. To turn reuse off: `"cache": { "reuseSessions": false }` in `keel.config.json`.
 
-Note: the Pong numbers above are from Keel 0.2, before session reuse.
+Note: the Pong numbers above are from Keel 0.2, on Claude through the Claude Agent SDK, before session reuse.
 
 **Budgets** stop Keel before it surprises you. When one is hit, Keel stops cleanly and `keel resume` carries on after you raise it:
 
@@ -119,7 +140,7 @@ Note: the Pong numbers above are from Keel 0.2, before session reuse.
 
 ## Bring your own MCPs
 
-`keel.config.json` takes MCP servers in the same shape as Claude Code's `.mcp.json`. Keel passes them straight to each stage; prompts describe what they need ("find the callers of this handler"), never a tool name, so you can swap one MCP for another without touching Keel.
+`keel.config.json` takes MCP servers in the same shape as Claude Code's `.mcp.json`: stdio (`command`, `args`, `env`), `http` or `sse` (`url`, `headers`). Keel connects to them with the AI SDK's MCP client and gives their tools to each stage, named `mcp__<server>__<tool>`; prompts describe what they need ("find the callers of this handler"), never a tool name, so you can swap one MCP for another without touching Keel.
 
 ```jsonc
 {
@@ -134,13 +155,14 @@ Note: the Pong numbers above are from Keel 0.2, before session reuse.
       "keel": { "stages": ["understand"] }                          // optional: only this stage sees it
     }
   },
+  "model": "anthropic:claude-sonnet-5-5",
   "conventions": "conventions.md",
   "cache": { "reuseSessions": true },
   "budgets": { "maxTurnsPerStage": 40, "maxBuildTurns": 120, "maxReviewRounds": 3, "maxCostUsd": 15 }
 }
 ```
 
-With no MCP at all, stages fall back to Read, Grep and Glob on the local checkout.
+With no MCP at all, stages use Keel's own Read, Grep and Glob on the local checkout. If a server won't start, Keel warns and carries on without it.
 
 ## What each stage can do
 
@@ -153,7 +175,7 @@ With no MCP at all, stages fall back to Read, Grep and Glob on the local checkou
 | Build | read, edit, bash (inside its worktree) + MCPs | changes on `keel/<feature>` |
 | Review | read-only + MCPs; sees only the diff, plan, conventions and check results | `review-<n>.json` |
 
-A pre-tool hook blocks `git push`, `git commit`, merges, `gh`, destructive git commands, edits outside the worktree, and any edit to the PRD.
+Keel's tools (Read, Grep, Glob, and for the builder Edit, Write, Bash) are its own code, and each one checks Keel's rules before it runs: no `git push`, `git commit`, merges, `gh` or destructive git commands, no reads or edits outside the checkout or worktree, and no edit to the PRD. A read-only stage isn't given Edit, Write or Bash at all. A blocked call is answered with the reason, so the agent can carry on another way.
 
 The prompts also ask for clean, DRY code: search before writing a helper, and when an existing helper almost fits, generalise it instead of writing a parallel copy. The reviewer treats a near-copy as a major issue.
 
@@ -186,7 +208,10 @@ Releases: see [RELEASING.md](RELEASING.md). Pushing a new version to `main` publ
 ```
 src/cli.ts        commands
 src/pipeline.ts   stage order, plan gate, builder ⇄ reviewer loop, PR
-src/agent.ts      one stage = one Agent SDK query(), tool access, safety hook
+src/agent.ts      one stage = one AI SDK tool loop, saved sessions, cost per request
+src/models.ts     providers, --model parsing, prices
+src/tools.ts      Read, Grep, Glob, Edit, Write, Bash and the rules they check
+src/mcp.ts        MCP servers from keel.config.json
 src/config.ts     keel.config.json, per-stage MCP selection
 src/state.ts      .keel/<feature>/ files and state.json
 src/replay.ts     replay and scoring
