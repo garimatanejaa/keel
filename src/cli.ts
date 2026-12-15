@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { Command } from "commander";
-import { loadConfig } from "./config.js";
+import { loadConfig, modelFor } from "./config.js";
+import { resolveModel } from "./models.js";
 import { init } from "./init.js";
 import { c, log, setLogFile } from "./log.js";
 import { answerQuestions, approvePlan, openPr, runBuild, runPlan } from "./pipeline.js";
@@ -25,6 +26,19 @@ function feature(name?: string): FeatureState {
 
 program.name("keel").description("PRD in, reviewed pull request out.").version(VERSION);
 
+const MODEL_HELP = 'model for this run, "<provider>:<model>" (anthropic, openai or google), e.g. openai:gpt-6.2-sol';
+
+/**
+ * keel.config.json, with --model (or KEEL_MODEL) applied, and the model named once in the log.
+ * A missing API key fails here, before any feature or stage is started.
+ */
+function config(opts: { model?: string }) {
+  const cfg = loadConfig(root, { model: opts.model });
+  resolveModel(modelFor(cfg));
+  log.step(c.dim(`model: ${modelFor(cfg)}`));
+  return cfg;
+}
+
 program
   .command("init")
   .description("write keel.config.json and conventions.md in this folder")
@@ -36,16 +50,17 @@ program
   .option("-n, --name <slug>", "feature name (defaults to the PRD's file name)")
   .option("-y, --yes", "don't ask questions; Keel records its assumptions instead")
   .option("--no-mcp", "use only built-in tools on the local checkout")
+  .option("-m, --model <model>", MODEL_HELP)
   .description("run Understand → Map → Size → Design, then stop at the plan gate")
-  .action(async (prd: string, opts: { name?: string; yes?: boolean; mcp: boolean }) => {
-    const config = loadConfig(root);
+  .action(async (prd: string, opts: { name?: string; yes?: boolean; mcp: boolean; model?: string }) => {
+    const cfg = config(opts);
     if (!existsSync(prd)) throw new Error(`No such file: ${prd}`);
     const slug = opts.name ?? slugify(basename(prd));
     const firstLine = readFileSync(prd, "utf8").split("\n").find((l) => l.trim()) ?? slug;
-    const inRepo = relative(config.repo.path, resolve(prd));
+    const inRepo = relative(cfg.repo.path, resolve(prd));
     const state = createFeature(root, slug, {
-      repoPath: config.repo.path,
-      baseRef: config.repo.baseBranch,
+      repoPath: cfg.repo.path,
+      baseRef: cfg.repo.baseBranch,
       nonInteractive: Boolean(opts.yes),
       noMcp: !opts.mcp,
       title: firstLine.replace(/^#+\s*/, "").slice(0, 72),
@@ -54,7 +69,7 @@ program
     copyFileSync(prd, join(featureDir(root, slug), "prd.md"));
     setLogFile(join(featureDir(root, slug), "run.log"));
     log.ok(`Feature ${c.bold(slug)} → ${join(KEEL_DIR, slug)}/`);
-    await runPlan(config, state, root);
+    await runPlan(cfg, state, root);
   });
 
 program
@@ -63,11 +78,12 @@ program
   .option("-t, --text <answers>", "your answers, e.g. \"1. yes, use key 0  2. …\"")
   .option("-f, --file <path>", "read your answers from a file")
   .option("--assume", "let Keel assume and record every answer")
+  .option("-m, --model <model>", MODEL_HELP)
   .description("answer the questions `keel plan` asked when it had no terminal, then keep planning")
-  .action(async (name: string | undefined, opts: { text?: string; file?: string; assume?: boolean }) => {
+  .action(async (name: string | undefined, opts: { text?: string; file?: string; assume?: boolean; model?: string }) => {
     const text = opts.file ? readFileSync(opts.file, "utf8") : (opts.text ?? null);
     if (!text && !opts.assume) throw new Error("Give your answers with --text or --file, or use --assume.");
-    await answerQuestions(loadConfig(root), feature(name), root, opts.assume ? null : text);
+    await answerQuestions(config(opts), feature(name), root, opts.assume ? null : text);
   });
 
 program
@@ -83,9 +99,10 @@ program
 program
   .command("build")
   .argument("[name]", "feature name (defaults to the latest)")
+  .option("-m, --model <model>", MODEL_HELP)
   .description("builder ⇄ reviewer loop in a git worktree, until the reviewer passes")
-  .action(async (name?: string) => {
-    await runBuild(loadConfig(root), feature(name), root);
+  .action(async (name: string | undefined, opts: { model?: string }) => {
+    await runBuild(config(opts), feature(name), root);
   });
 
 program
@@ -97,12 +114,13 @@ program
 program
   .command("resume")
   .argument("[name]", "feature name (defaults to the latest)")
+  .option("-m, --model <model>", MODEL_HELP)
   .description("continue from the last finished stage")
-  .action(async (name?: string) => {
-    const config = loadConfig(root);
+  .action(async (name: string | undefined, opts: { model?: string }) => {
+    const cfg = config(opts);
     const state = feature(name);
-    if (["new", "questions", "understood", "mapped", "sized", "designed"].includes(state.phase)) await runPlan(config, state, root);
-    else if (state.phase === "approved") await runBuild(config, state, root);
+    if (["new", "questions", "understood", "mapped", "sized", "designed"].includes(state.phase)) await runPlan(cfg, state, root);
+    else if (state.phase === "approved") await runBuild(cfg, state, root);
     else if (state.phase === "built") log.gate(`Built. Run ${c.teal(`keel pr ${state.slug}`)}.`);
     else log.ok(`Done: ${state.prUrl ?? state.phase}`);
   });
@@ -138,7 +156,7 @@ program
     console.log(c.dim(`${"step".padEnd(12)} ${"cost".padStart(7)} ${"input".padStart(7)} ${"cached".padStart(7)} ${"written".padStart(7)} ${"output".padStart(7)}  hit   turns`));
     for (const r of runs) {
       console.log(
-        `${r.step.padEnd(12)} $${r.costUsd.toFixed(2).padStart(6)} ${k(r.input)} ${k(r.cacheRead)} ${k(r.cacheWrite)} ${k(r.output)}  ${pct(cacheHitRate(r)).padStart(4)}  ${String(r.turns).padStart(4)}${r.resumed ? c.dim("  ↺ reused session") : ""}`,
+        `${r.step.padEnd(12)} $${r.costUsd.toFixed(2).padStart(6)} ${k(r.input)} ${k(r.cacheRead)} ${k(r.cacheWrite)} ${k(r.output)}  ${pct(cacheHitRate(r)).padStart(4)}  ${String(r.turns).padStart(4)}${r.resumed ? c.dim("  ↺ reused session") : ""}${r.model ? c.dim(`  ${r.model}`) : ""}`,
       );
     }
     const t = s.usage ?? ZERO;
@@ -154,10 +172,10 @@ program
   .option("-n, --name <slug>", "replay name")
   .option("--no-mcp", "use only built-in tools on the old checkout (avoids MCP leakage)")
   .option("--build", "also build it and compare the diff, not just the plan")
+  .option("-m, --model <model>", MODEL_HELP)
   .description("plan a shipped feature from its old code and score it against the real change")
-  .action(async (prd: string, opts: { before: string; after: string; name?: string; mcp: boolean; build?: boolean }) => {
-    const config = loadConfig(root);
-    await runReplay(config, root, { prd, before: opts.before, after: opts.after, name: opts.name, noMcp: !opts.mcp, build: Boolean(opts.build) });
+  .action(async (prd: string, opts: { before: string; after: string; name?: string; mcp: boolean; build?: boolean; model?: string }) => {
+    await runReplay(config(opts), root, { prd, before: opts.before, after: opts.after, name: opts.name, noMcp: !opts.mcp, build: Boolean(opts.build) });
   });
 
 program

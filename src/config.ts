@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
+import { DEFAULT_MODEL, parseModel } from "./models.js";
 
 /**
  * keel.config.json — the only place that knows about your MCPs, repo and budgets.
@@ -18,7 +19,7 @@ const McpServer = z
     type: z.enum(["stdio", "http", "sse"]).optional(),
     url: z.string().optional(),
     headers: z.record(z.string(), z.string()).optional(),
-    // Keel-only hints, stripped before the server is handed to the SDK
+    // Keel-only hints, stripped before Keel connects to the server
     keel: z
       .object({
         useFor: z.array(z.string()).default([]),
@@ -31,8 +32,19 @@ const McpServer = z
 export const STAGES = ["understand", "map", "size", "design", "build", "review"] as const;
 export type StageName = (typeof STAGES)[number];
 
+const Price = z.object({
+  input: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  cacheRead: z.number().nonnegative(),
+  cacheWrite: z.number().nonnegative().optional(),
+});
+
 const Config = z.object({
+  // "<provider>:<model>", e.g. "anthropic:claude-sonnet-5-5", "openai:gpt-6.2-sol", "google:gemini-3.5-flash".
+  // --model and KEEL_MODEL override it for one run.
   model: z.string().optional(),
+  // USD per million tokens, per model, for models Keel has no price for (or to correct one).
+  pricing: z.record(z.string(), Price).default({}),
   repo: z.object({
     path: z.string().default("."),
     baseBranch: z.string().default("main"),
@@ -63,7 +75,12 @@ export type KeelConfig = z.infer<typeof Config> & { root: string };
 
 export const CONFIG_FILE = "keel.config.json";
 
-export function loadConfig(root = process.cwd()): KeelConfig {
+/** The model a run uses: --model, then KEEL_MODEL, then keel.config.json, then Keel's default. */
+export function modelFor(config: KeelConfig): string {
+  return config.model ?? DEFAULT_MODEL;
+}
+
+export function loadConfig(root = process.cwd(), overrides: { model?: string } = {}): KeelConfig {
   const file = resolve(root, CONFIG_FILE);
   if (!existsSync(file)) {
     throw new Error(`No ${CONFIG_FILE} in ${root}. Run \`keel init\` first.`);
@@ -72,7 +89,9 @@ export function loadConfig(root = process.cwd()): KeelConfig {
   if (!parsed.success) {
     throw new Error(`Invalid ${CONFIG_FILE}:\n${parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`).join("\n")}`);
   }
-  return { ...parsed.data, root, repo: { ...parsed.data.repo, path: resolve(root, parsed.data.repo.path) } };
+  const model = overrides.model ?? process.env.KEEL_MODEL ?? parsed.data.model;
+  if (model) parseModel(model); // fail now, with a clear message, not in the middle of a stage
+  return { ...parsed.data, model, root, repo: { ...parsed.data.repo, path: resolve(root, parsed.data.repo.path) } };
 }
 
 /** MCP servers this stage may see, without Keel's own hint fields. */

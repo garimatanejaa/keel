@@ -50,7 +50,7 @@ function charge(config: KeelConfig, state: FeatureState, result: StageResult, ro
   state.costUsd = Number(state.usage.costUsd.toFixed(4));
   state.runs = [
     ...(state.runs ?? []),
-    { step, at: new Date().toISOString(), turns: result.turns, resumed: result.resumed, sessionId: result.sessionId, ...result.usage },
+    { step, at: new Date().toISOString(), model: result.model, turns: result.turns, resumed: result.resumed, sessionId: result.sessionId, ...result.usage },
   ];
   saveState(root, state);
   if (state.costUsd > config.budgets.maxCostUsd) {

@@ -2,7 +2,7 @@
 name: build
 description: Build an approved Keel plan with the builder and reviewer agents. Use only when the user runs /keel:build.
 disable-model-invocation: true
-argument-hint: [feature]
+argument-hint: [feature] [--model provider:model]
 allowed-tools: Bash(keel build:*), Bash(keel status), Bash(command -v keel), Bash(tail:*), Bash(cat:*), Read
 ---
 

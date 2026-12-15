@@ -2,24 +2,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { guard, extractJson, stripJson } from "../dist/agent.js";
+import { checkToolUse, extractJson, stripJson } from "../dist/agent.js";
+import { mcpToolName } from "../dist/mcp.js";
+import { BUILTIN_PRICES, DEFAULT_MODEL, parseModel, priceFor, resolveModel } from "../dist/models.js";
+import { globToRegExp, localTools } from "../dist/tools.js";
 import { ADDED_BY_DESIGN, ImpactMap, mergeDesignFiles, predictedFiles } from "../dist/impact.js";
 import { newer } from "../dist/update.js";
-import { add, cacheHitRate, delta, fromResult, ZERO } from "../dist/usage.js";
+import { add, cacheHitRate, fromTokens, ZERO } from "../dist/usage.js";
 import { context } from "../dist/prompts.js";
 import { approvePlan } from "../dist/pipeline.js";
 import { createFeature, featureDir, loadState, slugify } from "../dist/state.js";
 
 process.env.NO_COLOR = "1";
-const call = (h, tool_name, tool_input) =>
-  h({ hook_event_name: "PreToolUse", tool_name, tool_input }, undefined, { signal: new AbortController().signal });
-const decision = async (h, tool, input) => (await call(h, tool, input)).hookSpecificOutput?.permissionDecision ?? "allow";
+const allowed = (check, tool, input) => (check(tool, input) === null ? "allow" : "deny");
 
-test("guard: builders may edit and run tests inside their worktree only", async () => {
-  const g = guard("/repo/wt", "build", ["/repo/wt/docs/prds/pong.md"]);
+test("guard: builders may edit and run tests inside their worktree only", () => {
+  const check = checkToolUse("/repo/wt", "build", ["/repo/wt/docs/prds/pong.md"]);
   const cases = [
     ["Bash", { command: "npm test" }, "allow"],
     ["Bash", { command: "git status && git diff" }, "allow"],
@@ -30,17 +31,103 @@ test("guard: builders may edit and run tests inside their worktree only", async 
     ["Edit", { file_path: "/repo/wt/src/a.ts" }, "allow"],
     ["Write", { file_path: "src/new.ts" }, "allow"],
     ["Write", { file_path: "/repo/other/a.ts" }, "deny"],
+    ["Write", { file_path: "../other/a.ts" }, "deny"],
     ["Edit", { file_path: "/repo/wt/docs/prds/pong.md" }, "deny"],
     ["Edit", { file_path: "docs/prds/pong.md" }, "deny"],
+    ["Read", { file_path: "docs/prds/pong.md" }, "allow"],
+    ["Read", { file_path: "/etc/passwd" }, "deny"],
+    ["Grep", { pattern: "x", path: "/" }, "deny"],
   ];
-  for (const [tool, input, want] of cases) assert.equal(await decision(g, tool, input), want, `${tool} ${JSON.stringify(input)}`);
+  for (const [tool, input, want] of cases) assert.equal(allowed(check, tool, input), want, `${tool} ${JSON.stringify(input)}`);
 });
 
-test("guard: read-only stages can't edit or run commands", async () => {
-  const g = guard("/repo", "read");
-  assert.equal(await decision(g, "Read", { file_path: "/repo/a.ts" }), "allow");
-  assert.equal(await decision(g, "Edit", { file_path: "/repo/a.ts" }), "deny");
-  assert.equal(await decision(g, "Bash", { command: "ls" }), "deny");
+test("guard: read-only stages can't edit or run commands", () => {
+  const check = checkToolUse("/repo", "read");
+  assert.equal(allowed(check, "Read", { file_path: "/repo/a.ts" }), "allow");
+  assert.equal(allowed(check, "Edit", { file_path: "/repo/a.ts" }), "deny");
+  assert.equal(allowed(check, "Bash", { command: "ls" }), "deny");
+});
+
+/** A small git checkout to run Keel's tools in. */
+function checkout() {
+  const dir = mkdtempSync(join(tmpdir(), "keel-tools-"));
+  mkdirSync(join(dir, "src"));
+  writeFileSync(join(dir, "src", "a.js"), "export const a = 1;\nexport const b = 2;\n");
+  writeFileSync(join(dir, "src", "b.ts"), "// TODO: b\n");
+  writeFileSync(join(dir, "README.md"), "# demo\n");
+  writeFileSync(join(dir, "prd.md"), "# PRD\n");
+  return dir;
+}
+const run = (tools, name, input) => tools[name].execute(input, { toolCallId: "t", messages: [] });
+
+test("tools: read-only stages get Read, Grep and Glob, and they work inside the checkout", async () => {
+  const dir = checkout();
+  const tools = localTools(dir, "read");
+  assert.deepEqual(Object.keys(tools).sort(), ["Glob", "Grep", "Read"]);
+  assert.match(await run(tools, "Read", { file_path: "src/a.js" }), /1\s+export const a = 1;\n\s*2\s+export const b = 2;/);
+  assert.match(await run(tools, "Read", { file_path: "src/a.js", offset: 2, limit: 1 }), /^\s*2\s+export const b/);
+  assert.deepEqual((await run(tools, "Glob", { pattern: "**/*.ts" })).trim().split("\n"), ["src/b.ts"]);
+  assert.equal((await run(tools, "Grep", { pattern: "TODO" })).trim(), "src/b.ts");
+  assert.match(await run(tools, "Grep", { pattern: "const b", output_mode: "content" }), /src\/a\.js:2:export const b = 2;/);
+  assert.equal((await run(tools, "Grep", { pattern: "export", glob: "*.js", output_mode: "count" })).trim(), "src/a.js:2");
+  assert.match(await run(tools, "Read", { file_path: "/etc/hostname" }), /Blocked by Keel/);
+});
+
+test("tools: builders edit, write and run commands; the guard still holds", async () => {
+  const dir = checkout();
+  const tools = localTools(dir, "build", [join(dir, "prd.md")]);
+  assert.deepEqual(Object.keys(tools).sort(), ["Bash", "Edit", "Glob", "Grep", "Read", "Write"]);
+  await run(tools, "Edit", { file_path: "src/a.js", old_string: "a = 1", new_string: "a = 42" });
+  assert.match(readFileSync(join(dir, "src", "a.js"), "utf8"), /a = 42/);
+  assert.match(await run(tools, "Edit", { file_path: "src/a.js", old_string: "export", new_string: "x" }), /2 times/);
+  assert.match(await run(tools, "Edit", { file_path: "src/a.js", old_string: "nope", new_string: "x" }), /not found/i);
+  await run(tools, "Write", { file_path: "lib/new/c.js", content: "c\n" });
+  assert.equal(readFileSync(join(dir, "lib", "new", "c.js"), "utf8"), "c\n");
+  const out = await run(tools, "Bash", { command: "echo hi && exit 3" });
+  assert.match(out, /Exit code 3/);
+  assert.match(out, /hi/);
+  assert.match(await run(tools, "Bash", { command: "sleep 5", timeout_ms: 200 }), /Timed out/);
+  assert.match(await run(tools, "Write", { file_path: "prd.md", content: "x" }), /Blocked by Keel: The PRD/);
+  assert.match(await run(tools, "Bash", { command: "git push" }), /Blocked by Keel/);
+  // A symlink that points out of the worktree is outside it.
+  const outside = mkdtempSync(join(tmpdir(), "keel-out-"));
+  symlinkSync(outside, join(dir, "escape"));
+  assert.match(await run(tools, "Write", { file_path: "escape/x.js", content: "x" }), /Blocked by Keel/);
+  assert.deepEqual(readdirSync(outside), []);
+});
+
+test("glob patterns: ** crosses folders, * doesn't, braces pick one of", () => {
+  assert.ok(globToRegExp("**/*.ts").test("a/b/c.ts"));
+  assert.ok(globToRegExp("**/*.ts").test("c.ts"));
+  assert.ok(!globToRegExp("src/*.ts").test("src/a/b.ts"));
+  assert.ok(globToRegExp("*.{js,ts}").test("x.ts"));
+  assert.ok(!globToRegExp("*.{js,ts}").test("x.tsx"));
+});
+
+test("models: provider:model, aliases and bare ids; clear errors otherwise", () => {
+  assert.equal(parseModel("openai:gpt-6.2-sol").id, "openai:gpt-6.2-sol");
+  assert.equal(parseModel("google/gemini-3.5-flash").id, "google:gemini-3.5-flash");
+  assert.equal(parseModel("claude-opus-5-5").id, "anthropic:claude-opus-5-5");
+  assert.equal(parseModel("gpt-6.1-terra").id, "openai:gpt-6.1-terra");
+  assert.equal(parseModel("sonnet").id, DEFAULT_MODEL);
+  assert.throws(() => parseModel("llama"), /<provider>:<model>/);
+  assert.throws(() => resolveModel("mistral:large"), /doesn't support the provider "mistral"/);
+  const saved = process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  try {
+    assert.throws(() => resolveModel("openai:gpt-6.2-sol"), /No API key for openai\. Set OPENAI_API_KEY/);
+  } finally {
+    if (saved !== undefined) process.env.OPENAI_API_KEY = saved;
+  }
+  assert.ok(BUILTIN_PRICES[DEFAULT_MODEL], "the default model has a price");
+  assert.deepEqual(priceFor("openai:x", { "openai:x": { input: 1, output: 2, cacheRead: 0.1 } }), { input: 1, output: 2, cacheRead: 0.1 });
+  assert.equal(priceFor("openai:unknown"), undefined);
+});
+
+test("mcp: tool names are mcp__<server>__<tool>, safe for every provider", () => {
+  assert.equal(mcpToolName("github", "get_file"), "mcp__github__get_file");
+  assert.equal(mcpToolName("my server", "a.b"), "mcp__my_server__a_b");
+  assert.ok(mcpToolName("x".repeat(40), "y".repeat(40)).length <= 64);
 });
 
 test("extractJson takes the last json block; stripJson keeps the prose", () => {
@@ -131,21 +218,18 @@ test("plugin: manifest version matches package.json and every skill is user-invo
   }
 });
 
-test("usage: totals come from modelUsage, and a resumed session is only charged what it added", () => {
-  const t = fromResult({
-    total_cost_usd: 0.5,
-    modelUsage: {
-      a: { inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 900, cacheCreationInputTokens: 50, costUSD: 0.4 },
-      b: { inputTokens: 20, outputTokens: 5, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.1 },
-    },
-  });
-  assert.deepEqual(t, { costUsd: 0.5, input: 120, output: 15, cacheRead: 900, cacheWrite: 50 });
-  const base = { costUsd: 0.3, input: 100, output: 10, cacheRead: 400, cacheWrite: 50 };
-  assert.deepEqual(delta(t, base), { costUsd: 0.2, input: 20, output: 5, cacheRead: 500, cacheWrite: 0 });
-  // Totals lower than the baseline: the SDK had no saved totals, so everything is new spend.
-  assert.deepEqual(delta(base, t), base);
+test("usage: cost comes from token counts and the model's price, cache reads and writes priced apart", () => {
+  const price = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 };
+  const u = fromTokens({ inputTokens: 1500, inputTokenDetails: { noCacheTokens: 100, cacheReadTokens: 1000, cacheWriteTokens: 400 }, outputTokens: 50 }, price);
+  assert.deepEqual({ ...u, costUsd: Math.round(u.costUsd * 1e7) / 1e7 }, { costUsd: 0.0018, input: 100, output: 50, cacheRead: 1000, cacheWrite: 400 });
+  // No breakdown from the provider: everything that isn't a cache read or write is new input.
+  assert.equal(fromTokens({ inputTokens: 300, inputTokenDetails: { cacheReadTokens: 100 }, outputTokens: 0 }, price).input, 200);
+  // A cache write without its own price costs what new input costs (OpenAI and Gemini).
+  assert.equal(fromTokens({ inputTokens: 1e6, inputTokenDetails: { noCacheTokens: 0, cacheWriteTokens: 1e6 }, outputTokens: 0 }, { input: 3, output: 1, cacheRead: 0 }).costUsd, 3);
+  // No price: tokens are still counted, cost is 0.
+  assert.equal(fromTokens({ inputTokens: 10, outputTokens: 10 }).costUsd, 0);
   assert.equal(cacheHitRate({ ...ZERO, input: 100, cacheRead: 300 }), 0.75);
-  assert.deepEqual(add(ZERO, base), base);
+  assert.deepEqual(add(ZERO, u), u);
 });
 
 test("context: shared material always comes in the same order", () => {

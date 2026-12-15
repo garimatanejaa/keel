@@ -1,11 +1,12 @@
-// The planning pipeline end to end with a fake agent: stage order, session reuse, cost accounting.
+// The planning and build pipelines end to end with a fake model: stage order, session reuse, cost
+// accounting, and real tool calls going through Keel's own tools.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setQueryForTests } from "../dist/agent.js";
+import { runStage } from "../dist/agent.js";
+import { setModelForTests } from "../dist/models.js";
 import { runPlan } from "../dist/pipeline.js";
 import { createFeature, featureDir, loadState } from "../dist/state.js";
 
@@ -16,44 +17,84 @@ const MAP = {
   services: [{ name: "src", changes: [{ file: "src/a.js", kind: "modify", reason: "r" }] }],
 };
 
-/** A fake SDK: answers by stage, and keeps cumulative totals per session like the real one. */
-function fakeAgent({ resumable = true } = {}) {
+// USD per million tokens, picked so the sums are easy to check by hand.
+const PRICE = { input: 100, output: 1000, cacheRead: 10, cacheWrite: 125 };
+// A fresh request reads 500 new tokens; one that continues a session reads 50 and gets 900 from the cache.
+const FRESH = (500 * 100 + 20 * 1000 + 100 * 125) / 1e6; // 0.0825
+const CACHED = (50 * 100 + 20 * 1000 + 900 * 10 + 100 * 125) / 1e6; // 0.0465
+const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg ?? ""} ${a} ≈ ${b}`);
+
+const textOf = (message) =>
+  typeof message.content === "string" ? message.content : message.content.filter((p) => p.type === "text").map((p) => p.text).join("");
+
+/**
+ * A fake language model in the AI SDK's own provider format. `respond` sees one request and returns
+ * the answer text, or { tools: [{ name, input }] } to call tools. Every request is recorded.
+ */
+function fakeModel(respond) {
   const calls = [];
-  const totals = {}; // session id -> cumulative usage
-  const fake = ({ prompt, options }) => {
-    calls.push({ prompt, options });
-    const resumed = Boolean(options.resume);
-    if (resumed && !resumable) throw new Error("No conversation found with session ID: " + options.resume);
-    const id = resumed && !options.forkSession ? options.resume : randomUUID();
-    const before = resumed ? totals[options.resume] : { cost: 0, input: 0, read: 0, write: 0, out: 0 };
-    // A resumed stage re-reads nothing: most of its input comes from the cache.
-    const now = { cost: 0.1, input: resumed ? 50 : 500, read: resumed ? 900 : 0, write: 100, out: 20 };
-    const t = (totals[id] = {
-      cost: before.cost + now.cost, input: before.input + now.input, read: before.read + now.read,
-      write: before.write + now.write, out: before.out + now.out,
-    });
-    const text = prompt.includes("Stage: Understand (questions)")
-      ? '```json\n{ "questions": [] }\n```'
-      : prompt.includes("Stage: Map")
-        ? "## Impact\nsrc/a.js\n\n```json\n" + JSON.stringify(MAP) + "\n```"
-        : prompt.includes("Stage: Design")
-          ? "# Design\nok\n\n```json\n" + JSON.stringify({ files: [{ file: "src/a.js", kind: "modify", reason: "r" }, { file: "src/shared.js", kind: "modify", reason: "generalise a helper" }] }) + "\n```"
-          : "# Output\nok";
-    return (async function* () {
-      yield { type: "system", subtype: "init", session_id: id };
-      yield {
-        type: "result", subtype: "success", session_id: id, result: text, num_turns: 3, total_cost_usd: t.cost,
-        modelUsage: { m: { inputTokens: t.input, outputTokens: t.out, cacheReadInputTokens: t.read, cacheCreationInputTokens: t.write, costUSD: t.cost } },
+  let ids = 0;
+  const make = (id) => ({
+    specificationVersion: "v4",
+    provider: "test",
+    modelId: id.split(":")[1],
+    supportedUrls: {},
+    async doGenerate(options) {
+      const messages = options.prompt;
+      const users = messages.filter((m) => m.role === "user");
+      const call = {
+        model: id,
+        system: messages.filter((m) => m.role === "system").map(textOf).join("\n"),
+        prompt: textOf(users[users.length - 1]),
+        firstPrompt: textOf(users[0]),
+        userTurns: users.length,
+        afterTool: messages[messages.length - 1].role === "tool",
+        toolResults: messages.filter((m) => m.role === "tool").flatMap((m) => m.content),
+        tools: (options.tools ?? []).map((t) => t.name),
       };
-    })();
-  };
-  return { fake, calls };
+      calls.push(call);
+      const answer = respond(call);
+      const resumed = call.userTurns > 1;
+      const content =
+        typeof answer === "string"
+          ? [{ type: "text", text: answer }]
+          : answer.tools.map((t) => ({ type: "tool-call", toolCallId: `call_${++ids}`, toolName: t.name, input: JSON.stringify(t.input) }));
+      return {
+        content,
+        finishReason: { unified: typeof answer === "string" ? "stop" : "tool-calls", raw: undefined },
+        usage: {
+          inputTokens: { total: resumed ? 1050 : 600, noCache: resumed ? 50 : 500, cacheRead: resumed ? 900 : 0, cacheWrite: 100 },
+          outputTokens: { total: 20, text: 20, reasoning: 0 },
+        },
+        warnings: [],
+      };
+    },
+  });
+  return { make, calls };
+}
+
+/** Answers each planning stage with what Keel expects from it. */
+function planner({ failOnHistory = false } = {}) {
+  return fakeModel((call) => {
+    if (failOnHistory && call.userTurns > 1) throw new Error("the provider refused the conversation");
+    const p = call.prompt;
+    if (p.includes("Stage: Understand (questions)")) return '```json\n{ "questions": [] }\n```';
+    if (p.includes("Stage: Map")) return "## Impact\nsrc/a.js\n\n```json\n" + JSON.stringify(MAP) + "\n```";
+    if (p.includes("Stage: Design"))
+      return (
+        "# Design\nok\n\n```json\n" +
+        JSON.stringify({ files: [{ file: "src/a.js", kind: "modify", reason: "r" }, { file: "src/shared.js", kind: "modify", reason: "generalise a helper" }] }) +
+        "\n```"
+      );
+    return "# Output\nok";
+  });
 }
 
 function setup(reuseSessions = true) {
   const root = mkdtempSync(join(tmpdir(), "keel-pipe-"));
   const config = {
     root, conventions: "conventions.md", mcpServers: {}, cache: { reuseSessions },
+    model: "test:fake", pricing: { "test:fake": PRICE, "test:other": PRICE },
     repo: { path: root, baseBranch: "main" },
     budgets: { maxTurnsPerStage: 40, maxBuildTurns: 120, maxReviewRounds: 3, maxCostUsd: 15 },
   };
@@ -62,79 +103,97 @@ function setup(reuseSessions = true) {
   return { root, config, state };
 }
 
-test("planning chains sessions: each stage forks the previous one", async () => {
-  const { root, config, state } = setup();
-  const { fake, calls } = fakeAgent();
-  setQueryForTests(fake);
+async function withModel(fake, fn) {
+  setModelForTests(fake.make);
   try {
-    await runPlan(config, state, root);
+    return await fn();
   } finally {
-    setQueryForTests(null);
+    setModelForTests(null);
   }
+}
+
+test("planning chains sessions: each stage continues the conversation of the stage before it", async () => {
+  const { root, config, state } = setup();
+  const fake = planner();
+  await withModel(fake, () => runPlan(config, state, root));
   const saved = loadState(root, "demo");
   assert.equal(saved.phase, "designed");
+  const { calls } = fake;
   assert.equal(calls.length, 5, "questions, spec, map, size, design");
-  assert.equal(calls[0].options.resume, undefined);
-  const ids = ["questions", "spec", "map", "size"].map((k) => saved.sessions[k]);
+  assert.equal(calls[0].userTurns, 1, "the first stage starts fresh");
   calls.slice(1).forEach((call, i) => {
-    assert.equal(call.options.resume, ids[i], `stage ${i + 2} resumes the stage before it`);
-    assert.equal(call.options.forkSession, true);
+    assert.equal(call.userTurns, i + 2, `stage ${i + 2} carries every earlier stage's conversation`);
+    assert.equal(call.firstPrompt, calls[0].prompt);
   });
+  // Each stage is a fork: its own session id, so the one it came from is kept for a rerun.
+  const ids = ["questions", "spec", "map", "size", "design"].map((k) => saved.sessions[k]);
+  assert.equal(new Set(ids).size, 5);
   // The system prompt never changes, so the cache can reuse it.
-  assert.equal(new Set(calls.map((c) => c.options.systemPrompt)).size, 1);
+  assert.equal(new Set(calls.map((c) => c.system)).size, 1);
   // Shared material comes first in every prompt.
   for (const c of calls) assert.ok(c.prompt.startsWith("<prd>"), "prompt starts with the PRD");
+  // Planning is read-only: no tool that edits or runs commands is even offered.
+  for (const c of calls) assert.deepEqual(c.tools.sort(), ["Glob", "Grep", "Read"]);
 });
 
-test("cost: resumed sessions are charged only what they added", async () => {
+test("cost: every request is priced from its tokens, and continued sessions are charged only what they added", async () => {
   const { root, config, state } = setup();
-  const { fake } = fakeAgent();
-  setQueryForTests(fake);
-  try {
-    await runPlan(config, state, root);
-  } finally {
-    setQueryForTests(null);
-  }
+  await withModel(planner(), () => runPlan(config, state, root));
   const saved = loadState(root, "demo");
-  // 5 stages at $0.10 each. The SDK reports cumulative totals that grow along the chain; summing
-  // those would give $1.50.
-  assert.equal(saved.costUsd, 0.5);
-  assert.deepEqual(saved.usage, { costUsd: 0.5, input: 700, output: 100, cacheRead: 3600, cacheWrite: 500 });
+  near(saved.costUsd, FRESH + 4 * CACHED, "1 fresh stage + 4 continued");
+  assert.deepEqual({ ...saved.usage, costUsd: 0 }, { costUsd: 0, input: 700, output: 100, cacheRead: 3600, cacheWrite: 500 });
   assert.equal(saved.runs.length, 5);
   assert.deepEqual(saved.runs.map((r) => r.resumed), [false, true, true, true, true]);
+  assert.ok(saved.runs.every((r) => r.model === "test:fake"));
 });
 
 test("reuseSessions: false gives every stage a fresh session", async () => {
   const { root, config, state } = setup(false);
-  const { fake, calls } = fakeAgent();
-  setQueryForTests(fake);
-  try {
-    await runPlan(config, state, root);
-  } finally {
-    setQueryForTests(null);
-  }
-  assert.ok(calls.every((c) => c.options.resume === undefined));
-  assert.equal(loadState(root, "demo").costUsd, 0.5);
+  const fake = planner();
+  await withModel(fake, () => runPlan(config, state, root));
+  assert.ok(fake.calls.every((c) => c.userTurns === 1));
+  near(loadState(root, "demo").costUsd, 5 * FRESH);
 });
 
-test("a session that can't be resumed falls back to a fresh one", async () => {
+test("a session that can't be continued falls back to a fresh one", async () => {
   const { root, config, state } = setup();
-  const { fake, calls } = fakeAgent({ resumable: false });
-  setQueryForTests(fake);
-  try {
-    await runPlan(config, state, root);
-  } finally {
-    setQueryForTests(null);
-  }
+  const fake = planner({ failOnHistory: true });
+  await withModel(fake, () => runPlan(config, state, root));
   const saved = loadState(root, "demo");
   assert.equal(saved.phase, "designed");
-  // 1 fresh + 4 × (failed resume, fresh retry)
-  assert.equal(calls.length, 9);
-  assert.equal(saved.costUsd, 0.5);
+  // 1 fresh + 4 × (refused, fresh retry)
+  assert.equal(fake.calls.length, 9);
+  near(saved.costUsd, 5 * FRESH);
   assert.ok(readFileSync(join(featureDir(root, "demo"), "design.md"), "utf8").includes("ok"));
 });
 
-test("build: round 2 continues the builder's session with a short prompt; the reviewer is always fresh", async () => {
+test("a session from another model isn't continued: the stage starts fresh on the new one", async () => {
+  const { root, config } = setup();
+  const fake = fakeModel(() => "hi");
+  const base = { stage: "map", system: "s", cwd: root, access: "read", noMcp: true };
+  await withModel(fake, async () => {
+    const first = await runStage({ ...base, config, prompt: "one" });
+    assert.ok(first.ok && first.sessionId);
+    const second = await runStage({ ...base, config: { ...config, model: "test:other" }, prompt: "two", resume: first.sessionId, fork: true });
+    assert.equal(second.resumed, false);
+    assert.equal(second.model, "test:other");
+  });
+  assert.equal(fake.calls[1].userTurns, 1);
+  assert.equal(fake.calls[1].model, "test:other");
+});
+
+test("budgets: a stage stops after maxTurns model requests", async () => {
+  const { root, config } = setup();
+  const fake = fakeModel(() => ({ tools: [{ name: "Glob", input: { pattern: "*.md" } }] }));
+  const result = await withModel(fake, () =>
+    runStage({ stage: "map", config, system: "s", prompt: "loop forever", cwd: root, access: "read", noMcp: true, maxTurns: 3 }),
+  );
+  assert.equal(fake.calls.length, 3);
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "error_max_turns");
+});
+
+test("build: real tool calls edit the worktree; round 2 continues the builder's session; the reviewer is always fresh", async () => {
   const { execFileSync } = await import("node:child_process");
   const { runBuild } = await import("../dist/pipeline.js");
   const { root, config, state } = setup();
@@ -149,54 +208,45 @@ test("build: round 2 continues the builder's session with a short prompt; the re
   for (const f of ["spec.md", "impact-map.md", "design.md"]) writeFileSync(join(featureDir(root, "demo"), f), `# ${f}\n`);
   Object.assign(state, { phase: "approved" });
 
-  const calls = [];
+  let builds = 0;
   let reviews = 0;
-  let n = 0;
-  const totals = {};
-  setQueryForTests(({ prompt, options }) => {
-    calls.push({ prompt, options });
-    const id = options.resume && !options.forkSession ? options.resume : `s${++n}`;
-    const prev = options.resume ? totals[options.resume] ?? 0 : 0;
-    totals[id] = prev + 0.1;
-    let text = "done";
-    if (prompt.includes("Stage: Build")) writeFileSync(join(options.cwd, "a.js"), `export const a = ${100 + calls.length};\n`);
-    if (prompt.includes("Stage: Review")) {
+  const fake = fakeModel((call) => {
+    if (call.prompt.includes("Stage: Review")) {
       reviews++;
       const verdict = reviews === 1 ? "changes" : "pass";
-      text = "```json\n" + JSON.stringify({ verdict, summary: verdict, issues: reviews === 1 ? [{ file: "a.js", severity: "major", comment: "fix" }] : [] }) + "\n```";
+      return "```json\n" + JSON.stringify({ verdict, summary: verdict, issues: reviews === 1 ? [{ file: "a.js", severity: "major", comment: "fix" }] : [] }) + "\n```";
     }
-    return (async function* () {
-      yield { type: "result", subtype: "success", session_id: id, result: text, num_turns: 2, total_cost_usd: totals[id], modelUsage: {} };
-    })();
+    if (call.afterTool) return "done";
+    builds++;
+    // The builder writes through Keel's Write tool, and tries a push that the guard blocks.
+    return {
+      tools: [
+        { name: "Write", input: { file_path: "a.js", content: `export const a = ${100 + builds};\n` } },
+        { name: "Bash", input: { command: "git push origin HEAD" } },
+      ],
+    };
   });
-  try {
-    await runBuild(config, state, root);
-  } finally {
-    setQueryForTests(null);
-  }
+  await withModel(fake, () => runBuild(config, state, root));
   const saved = loadState(root, "demo");
   assert.equal(saved.phase, "built");
-  const builds = calls.filter((c) => c.prompt.includes("Stage: Build"));
-  const reviewsCalls = calls.filter((c) => c.prompt.includes("Stage: Review"));
-  assert.equal(builds.length, 2);
-  assert.equal(builds[0].options.resume, undefined);
-  assert.equal(builds[1].options.resume, saved.sessions.build, "round 2 continues round 1's session");
-  assert.equal(builds[1].options.forkSession, false);
-  assert.ok(builds[1].prompt.startsWith("## Stage: Build, round 2"), "round 2 gets the short follow-up prompt");
-  assert.ok(builds[1].prompt.includes("fix"), "with the review issues");
-  assert.ok(reviewsCalls.every((c) => c.options.resume === undefined), "the reviewer never sees the builder's session");
-  assert.equal(saved.costUsd, 0.4, "2 builds + 2 reviews, nothing counted twice");
+  const buildCalls = fake.calls.filter((c) => c.prompt.includes("Stage: Build"));
+  const reviewCalls = fake.calls.filter((c) => c.prompt.includes("Stage: Review"));
+  assert.equal(buildCalls.length, 4, "2 rounds × (tool calls, then the answer)");
+  assert.deepEqual(buildCalls[0].tools.sort(), ["Bash", "Edit", "Glob", "Grep", "Read", "Write"]);
+  assert.equal(buildCalls[0].userTurns, 1);
+  assert.equal(buildCalls[2].userTurns, 2, "round 2 continues round 1's conversation");
+  assert.ok(buildCalls[2].prompt.startsWith("## Stage: Build, round 2"), "round 2 gets the short follow-up prompt");
+  assert.ok(buildCalls[2].prompt.includes("fix"), "with the review issues");
+  assert.ok(reviewCalls.every((c) => c.userTurns === 1), "the reviewer never sees the builder's session");
+  assert.match(JSON.stringify(buildCalls[1].toolResults), /Blocked by Keel/, "the push was blocked");
+  const head = execFileSync("git", ["show", `${saved.branch ?? "keel/demo"}:a.js`], { cwd: root, encoding: "utf8" });
+  assert.equal(head, "export const a = 102;\n", "the builder's second edit is what Keel committed");
+  near(saved.costUsd, 2 * FRESH + 2 * CACHED + 2 * FRESH, "round 1 (2 fresh), round 2 (2 cached), 2 fresh reviews");
 });
 
 test("design: files it adds land in impact-map.json and .md, and don't count as the person's edits", async () => {
   const { root, config, state } = setup();
-  const { fake } = fakeAgent();
-  setQueryForTests(fake);
-  try {
-    await runPlan(config, state, root);
-  } finally {
-    setQueryForTests(null);
-  }
+  await withModel(planner(), () => runPlan(config, state, root));
   const dir = featureDir(root, "demo");
   const map = JSON.parse(readFileSync(join(dir, "impact-map.json"), "utf8"));
   const files = map.services.flatMap((s) => s.changes.map((c) => c.file));
