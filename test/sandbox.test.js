@@ -1,7 +1,7 @@
 // What the builder's commands can reach: the environment they get, and the OS sandbox around them.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -44,16 +44,18 @@ test("environment: no API keys, tokens or passwords, whatever they're called", (
 
 test("environment: git has no credential helper left, and auth headers in GIT_CONFIG_* are dropped", () => {
   const dir = folder();
-  writeFileSync(join(dir, ".gitconfig"), "[credential]\n\thelper = store\n");
+  writeFileSync(join(dir, ".gitconfig"), `[credential]\n\thelper = "!f() { echo username=me; echo password=hunter2; }; f"\n`);
+  const plain = { PATH: process.env.PATH, HOME: dir };
   const env = scrubbedEnv({
-    PATH: process.env.PATH, HOME: dir,
+    ...plain,
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: "AUTHORIZATION: basic c2VjcmV0",
     GIT_CONFIG_KEY_1: "safe.directory", GIT_CONFIG_VALUE_1: "*",
   });
   assert.doesNotMatch(JSON.stringify(env), /AUTHORIZATION/);
-  const config = execFileSync("git", ["config", "--get-all", "credential.helper"], { cwd: dir, env, encoding: "utf8" });
-  assert.equal(config, "store\n\n", "the empty last entry clears the ones before it");
+  const passwordWith = (e) => spawnSync("git", ["credential", "fill"], { cwd: dir, env: e, encoding: "utf8", input: "protocol=https\nhost=example.invalid\n\n", timeout: 10_000 }).stdout;
+  assert.match(passwordWith({ ...plain, GIT_CONFIG_NOSYSTEM: "1" }), /hunter2/, "the helper works when it's asked");
+  assert.doesNotMatch(passwordWith(env), /hunter2/, "and a builder's git doesn't ask it");
   assert.equal(execFileSync("git", ["config", "safe.directory"], { cwd: dir, env, encoding: "utf8" }).trim(), "*", "harmless settings stay");
 });
 
