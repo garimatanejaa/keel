@@ -5,21 +5,63 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![node >= 22](https://img.shields.io/badge/node-%3E%3D22-brightgreen)
 
-PRD in, reviewed pull request out.
+**PRD in, reviewed pull request out.**
 
-Keel is a CLI and Claude Code plugin built on [Vercel's AI SDK](https://ai-sdk.dev), so it runs on Claude, GPT or Gemini. Give it a PRD: it asks you what's unclear, maps which code changes, sizes and designs the work, then (after you approve the plan) builds it in a git worktree with a separate reviewer agent, and opens the PR when you say so.
+Keel is a CLI and Claude Code plugin that takes a product spec to a pull request, on Claude, GPT or Gemini. It asks what's unclear, maps which code changes, sizes and designs the work, and stops for your approval. Then a builder agent writes the code in a git worktree while a separate reviewer agent sends it back until it's right.
 
 ```mermaid
 flowchart LR
   PRD[PRD] --> U[Understand] --> M[Map] --> S[Size] --> D[Design] --> G{you approve}
-  G --> B[Build] --> R[Review]
+  G --> B[Build] --> T[Lint + tests] --> R[Review]
   R -- changes --> B
   R -- pass --> C[commit] --> P{keel pr} --> PR[PR]
 ```
 
-Stage order, the plan gate and budgets live in code, not in a prompt. Agents never push, merge, commit or edit your PRD: Keel does the git work itself, and only when you run the command. The builder's commands run without your API keys or tokens, inside an OS sandbox where one is available (see [Security model](#security-model)).
+What makes it more than a long prompt:
 
-**Why it's built this way:** [docs/design.md](docs/design.md). **How well it plans:** [bench/](bench/README.md).
+- **The order is code, not a request.** Stages, the approval gate, budgets and resume points are TypeScript. No model can skip one.
+- **The builder is contained.** Its commands run in an OS sandbox without your keys or credential files. Agents never commit, push or open a PR: Keel does, when you say so.
+- **The reviewer is independent.** It starts fresh every round and never sees the builder's reasoning. Keel commits only when it passes *and* your tests do.
+- **You know what it costs.** Every request is priced, a budget stops a run partway, and prompts are laid out so each stage can reuse the one before from the provider's cache.
+- **Every feature you've shipped is a test case.** `keel replay` plans it again from the old code and scores the plan against what really changed.
+
+[Why it's built this way](docs/design.md) · [Benchmark](bench/README.md) · [Changelog](CHANGELOG.md)
+
+## Try it without an API key
+
+```bash
+git clone https://github.com/garimatanejaa/keel && cd keel
+npm install && npm run demo
+```
+
+The demo takes a real PRD to a pull request on a small todo CLI. Only the model's answers are scripted; the tools, sandbox, git and tests are real. The scripted builder's first try has a bug (it accepts 30 February), so you can watch a review round send it back. Part of what it prints:
+
+```text
+$ keel build
+▸ build  keel/due-dates → /tmp/…/todo-cli/.keel/worktrees/due-dates
+  · commands run in bubblewrap: they can write only to the worktree, temp folders and package caches, and can't read credentials
+  · checks pass on main before any change
+
+▸ builder · round 1
+    …
+    Bash npm test
+    Bash git commit -am "due dates"
+    blocked: Keel commits once the reviewer passes. Leave changes uncommitted.
+  · checks: passed
+
+▸ reviewer · round 1  7 file(s) changed
+  · changes requested: Impossible dates are accepted, which breaks acceptance criterion 5. (1 blocking)
+
+▸ builder · round 2
+    Edit src/dates.js
+    Edit test/dates.test.js
+    Bash npm test
+  · checks: passed
+
+▸ reviewer · round 2  7 file(s) changed
+  · pass: All six acceptance criteria are implemented and tested. (0 blocking)
+✓ Built and reviewed on keel/due-dates after 2 round(s)
+```
 
 ## Install
 
@@ -53,7 +95,7 @@ In the repo you want Keel to work on:
 
 ```bash
 keel init                     # writes keel.config.json + conventions.md, adds .keel/ to .gitignore
-# edit keel.config.json: your MCP servers, test and lint commands
+#   check keel.config.json: setup, test and lint commands, your MCP servers
 
 keel plan docs/saved-carts.md # asks you questions, then writes the plan
 #   review .keel/saved-carts/: spec.md, impact-map.md, sizing.md, design.md
@@ -66,10 +108,14 @@ keel pr                       # Keel pushes the branch and opens the PR
 keel status                   # every feature, where it is, what it cost, how much came from cache
 keel cost                     # cost and prompt-cache use for each step of the latest feature
 keel resume                   # pick up after a crash, a budget stop or a closed laptop
+keel clean                    # remove the feature's worktree when you're done (the branch stays)
 ```
 
 - `keel plan --yes` skips the questions and records assumptions instead. `--no-mcp` uses only the built-in tools. `--model openai:gpt-6.2-sol` picks the model for this run.
 - Without a terminal (CI, the plugin), `keel plan` stops after writing its questions. Answer with `keel answer <feature> --text "1. … 2. …"` (or `--file`, or `--assume`) and it carries on.
+- `keel build` first runs your setup, lint and test commands in the new worktree. If they already fail, no build could pass, so it stops before a model is paid (`--skip-baseline` builds anyway).
+- Out of review rounds? Fix the worktree by hand and run `keel build` again: it's checked and reviewed as it is. Or raise `budgets.maxReviewRounds` to give the builder another go.
+- Commands exit with 0 when they did what you asked, 2 when Keel stopped early (budget, out of rounds) and 1 on an error.
 - Everything Keel prints for a feature also goes to `.keel/<feature>/run.log`.
 
 ### Editing the plan
@@ -88,7 +134,7 @@ Keel talks to every provider through Vercel's AI SDK. A model is written `<provi
 | OpenAI | `openai:gpt-6.2-sol` | `OPENAI_API_KEY` |
 | Google | `google:gemini-3.5-flash` | `GOOGLE_GENERATIVE_AI_API_KEY` (or `GEMINI_API_KEY`) |
 
-Set it in `keel.config.json` (`"model": "openai:gpt-6.2-sol"`), with `KEEL_MODEL`, or for one run with `--model` on `plan`, `answer`, `build`, `resume` and `replay`. The flag wins over `KEEL_MODEL`, which wins over the config. You can plan on one model and build on another; a stage that switches model starts a fresh conversation, since one provider can't continue another's. `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and `GOOGLE_GENERATIVE_AI_BASE_URL` point Keel at a proxy or gateway.
+Set it in `keel.config.json` (`"model": "openai:gpt-6.2-sol"`), with `KEEL_MODEL`, or for one run with `--model` on `plan`, `answer`, `build`, `resume` and `replay`. The flag wins over `KEEL_MODEL`, which wins over the config. You can plan on one model and build on another; a stage that switches model starts a fresh conversation, since one provider can't continue another's. `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and `GOOGLE_GENERATIVE_AI_BASE_URL` point Keel at a proxy or gateway (for Anthropic, with or without the `/v1`).
 
 ## What it costs
 
@@ -125,27 +171,28 @@ What drives the cost:
 - **Replays** cost the same as a plan, plus a build if you pass `--build`.
 - **The model** (see [Pick a model](#pick-a-model)).
 
+These numbers are from Keel 0.2, before stages shared a session.
+
 ### Prompt caching
 
-Every provider caches repeated prompt prefixes: OpenAI and Gemini do it on their own, and Keel turns it on for Anthropic. Keel is built so the cache actually gets hit:
+Providers charge much less for input they've seen before, so Keel makes sure most of it is:
 
-- **Stages share a session.** Questions → spec → map → size → design each fork the previous stage's session, so code an earlier stage read is still in context and comes from the cache instead of being read again. Builder round 2+ continues round 1's session and gets only the review, not the whole plan again. Sessions are saved as JSON in `.keel/sessions/`.
-- **The reviewer never shares one.** It always starts fresh, so it can't see the builder's reasoning.
-- **Stable prefixes.** Every stage uses the same system prompt, and every prompt puts the shared material first in a fixed order (PRD, answers, spec, impact map, sizing, design, conventions), with the stage's own instructions last.
-- **Measured, not assumed.** Keel records input, cached, cache-written and output tokens for every step. `keel cost` shows them per step and `keel status` shows the cache-hit rate per feature. A resumed session is charged only for the requests it made itself.
+- **Stages share a session.** Questions → spec → map → size → design each fork the previous stage's session, so code an earlier stage read comes from the cache instead of being read again. Builder round 2+ continues round 1 and gets only the review. The reviewer never shares one.
+- **Stable prefixes.** Every stage has the same system prompt, and every prompt puts the shared material first in a fixed order, with the stage's own instructions last.
+- **Measured.** `keel cost` shows new, cached and written tokens for each step, and `keel status` the cache-hit rate for each feature.
 
-If a session can't be resumed (another machine, a deleted `.keel/sessions/` file, another model, or the provider refuses the history), Keel starts a fresh one with the full prompt. To turn reuse off: `"cache": { "reuseSessions": false }` in `keel.config.json`.
+If a session can't be resumed (another machine, another model, a deleted file), Keel starts a fresh one with the full prompt. `"cache": { "reuseSessions": false }` turns reuse off.
 
-Note: the Pong numbers above are from Keel 0.2, on Claude through the Claude Agent SDK, before session reuse.
+### Budgets
 
-**Budgets** stop Keel before it surprises you. When one is hit, Keel stops cleanly and `keel resume` carries on after you raise it:
+When one is reached, Keel stops, even in the middle of a stage, with everything saved. Raise it and `keel resume` carries on from there:
 
 ```jsonc
 "budgets": {
-  "maxCostUsd": 15,        // per feature, plan + build together
+  "maxCostUsd": 15,        // per feature, plan + build together; checked after every request
   "maxTurnsPerStage": 40,  // per planning or review stage
   "maxBuildTurns": 120,    // per builder round
-  "maxReviewRounds": 3
+  "maxReviewRounds": 3     // builder ⇄ reviewer rounds
 }
 ```
 
@@ -155,7 +202,11 @@ Note: the Pong numbers above are from Keel 0.2, on Claude through the Claude Age
 
 ```jsonc
 {
-  "repo": { "path": ".", "baseBranch": "main", "testCommand": "npm test", "lintCommand": "npm run lint" },
+  "repo": {
+    "path": ".", "baseBranch": "main",
+    "setupCommand": "npm ci",                                       // run once in each new worktree
+    "testCommand": "npm test", "lintCommand": "npm run lint"
+  },
   "mcpServers": {
     "code": {
       "command": "npx", "args": ["-y", "your-code-context-mcp"],
@@ -163,18 +214,21 @@ Note: the Pong numbers above are from Keel 0.2, on Claude through the Claude Age
     },
     "jira": {
       "type": "http", "url": "https://…",
-      "keel": { "stages": ["understand"] }                          // optional: only this stage sees it
+      "headers": { "Authorization": "Bearer ${JIRA_TOKEN}" },       // from the environment
+      "keel": { "stages": ["understand"], "tools": ["get_*"] }      // optional: only this stage, only these tools
     }
   },
   "model": "anthropic:claude-sonnet-5-5",
   "conventions": "conventions.md",
   "cache": { "reuseSessions": true },
-  "build": { "sandbox": "auto", "network": true, "passEnv": [] },
+  "build": { "sandbox": "auto", "network": true, "passEnv": [], "passFiles": [] },
   "budgets": { "maxTurnsPerStage": 40, "maxBuildTurns": 120, "maxReviewRounds": 3, "maxCostUsd": 15 }
 }
 ```
 
-With no MCP at all, stages use Keel's own Read, Grep and Glob on the local checkout. If a server won't start, Keel warns and carries on without it.
+The file may have comments, and a misspelt setting is an error. With no MCP at all, stages use Keel's own Read, Grep and Glob on the local checkout. If a server won't start, Keel warns and carries on without it.
+
+An MCP server's tools do whatever that server does: Keel's rules cover its own tools, not theirs. If a server can also write (merge a PR, change a ticket), list the tools you want in `keel.tools`.
 
 ## What each stage can do
 
@@ -187,16 +241,21 @@ With no MCP at all, stages use Keel's own Read, Grep and Glob on the local check
 | Build | read, edit, bash (inside its worktree) + MCPs | changes on `keel/<feature>` |
 | Review | read-only + MCPs; sees only the diff, plan, conventions and check results | `review-<n>.json` |
 
-Keel's tools (Read, Grep, Glob, and for the builder Edit, Write, Bash) are its own code, and each one checks Keel's rules before it runs: no `git push`, `git commit`, merges, `gh` or destructive git commands, no reads or edits outside the checkout or worktree, and no edit to the PRD. A read-only stage isn't given Edit, Write or Bash at all. A blocked call is answered with the reason, so the agent can carry on another way.
+Read, Grep, Glob, Edit, Write and Bash are Keel's own code, and each one checks Keel's rules before it runs. A read-only stage isn't given Edit, Write or Bash at all. A blocked call is answered with the reason, so the agent can carry on another way.
 
 ## Security model
 
 The builder edits files and runs commands, so Keel contains it in layers:
 
-- **Paths.** Every file tool refuses paths outside the checkout or worktree (after following symlinks) and any edit to the PRD.
-- **Commands.** Before a command runs, Keel parses it (through `&&`, pipes, `$(…)`, backticks and `bash -c`) and blocks git push, commit, merge and history rewrites, `gh`, `sudo`, `eval`, and `cd`, `rm`, `cp` or redirects that leave the worktree. The agent is told why, so it can do the job another way. This is a guardrail, not the boundary: a shell can always say things another way.
-- **No credentials.** The builder's commands, and your lint and test commands after them, run without API keys, tokens or SSH agent, and git and gh can't prompt for any. Pass one through on purpose with `"build": { "passEnv": ["MY_REGISTRY_TOKEN"] }`.
-- **OS sandbox.** On macOS (`sandbox-exec`) and on Linux with [bubblewrap](https://github.com/containers/bubblewrap) installed, commands run with the filesystem read-only except the worktree, temp folders and package caches. `"sandbox": "required"` refuses to build without one, `"off"` turns it off, and `"network": false` cuts the network too.
+- **OS sandbox.** On macOS (`sandbox-exec`) and on Linux with [bubblewrap](https://github.com/containers/bubblewrap), commands can write only to the worktree, temp folders and package caches. They can't read `~/.ssh`, `~/.aws`, `~/.npmrc`, your repo's `.env` files and other usual places for credentials, or reach the Docker socket. `"sandbox": "required"` refuses to build without one, `"off"` turns it off, and `"network": false` cuts the network, except for servers your tests start themselves.
+- **No credentials.** The builder's commands, and your setup, lint and test commands, run without API keys, tokens, an SSH agent or a git credential helper. Hand one over on purpose with `passEnv` (`["MY_REGISTRY_TOKEN"]`) or `passFiles` (`["~/.npmrc"]`).
+- **Paths.** File tools refuse paths outside the checkout or worktree (after following symlinks), git's own files, and files that usually hold secrets. The PRD can't be edited; if a command changes it anyway, Keel puts it back.
+- **Commands.** A shell parser reads each command before it runs, through quotes, loops, substitutions, here-documents and wrappers like `env` or `xargs`. It allows only git commands that look, and blocks `gh`, `sudo`, `eval` and changes outside the worktree. This is a guardrail that explains itself to the agent, not the boundary: a shell can always say things another way.
+- **Keel's own git.** It runs with hooks off, and only after checking that the worktree still belongs to your repo, so nothing the builder left behind runs with your credentials.
+
+Without a sandbox (Windows, or Linux without bubblewrap) Keel says so and goes on with the other layers. If bubblewrap is installed but Keel says it doesn't work, your system probably blocks unprivileged user namespaces, as Ubuntu 24.04 does by default; `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` allows them until the next restart.
+
+What it doesn't cover: with the network on, a command can send out anything it *can* read, such as your source code. Use `"network": false` if your setup command has already installed everything.
 
 More in [docs/design.md](docs/design.md#4-keels-own-tools-and-a-security-model-in-layers).
 
@@ -224,32 +283,39 @@ Prompts are in `prompts/`. To change one for a single project, copy it to `<proj
 
 ```bash
 npm install
-npm test          # builds, then runs unit + CLI tests (no model calls)
+npm test          # builds, then runs everything, from unit tests to a full PRD → PR run
+npm run lint
+npm run demo      # the full run again, to watch
 npm run dev -- plan prd.md
 scripts/live-run.sh anthropic:claude-sonnet-5-5 out/   # a real run on examples/todo-cli (needs the API key)
 ```
 
-`npm test` never calls a model: a fake one answers each stage, so the guard, sandbox, sessions, costs, budgets and a real builder ⇄ reviewer round are all tested offline. Real-model runs live in the **live** workflow (Actions tab → live → Run workflow), which reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GOOGLE_GENERATIVE_AI_API_KEY` from the repo's Actions secrets: `smoke` plans and builds the example on each provider and records it, `bench` runs the benchmark. Each run has a cost cap, and nothing is pushed or published.
+`npm test` needs no key and costs nothing. A scripted model stands in for the real one, behind each provider's own HTTP format; the worktrees, tools, sandbox, checks and git work are real. CI runs it on Linux and macOS, on Node 22 and 24.
+
+Runs on real models are in the **live** workflow (Actions tab → live → Run workflow), with `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GOOGLE_GENERATIVE_AI_API_KEY` as Actions secrets: `smoke` plans and builds the example on each provider and records it, `bench` runs the benchmark. Each run has a cost cap, and nothing is pushed or published.
 
 Releases: see [RELEASING.md](RELEASING.md). Pushing a new version to `main` publishes `@garimatanejaa/keel` to npm.
 
 ```
 src/cli.ts        commands
-src/pipeline.ts   stage order, plan gate, builder ⇄ reviewer loop, PR
-src/agent.ts      one stage = one AI SDK tool loop, saved sessions, cost per request
+src/plan.ts       questions → spec → map → size → design, and the gate
+src/build.ts      builder ⇄ reviewer loop in a worktree
+src/pr.ts         pushing the branch and opening the PR
+src/replay.ts     replay and scoring
+src/steps.ts      one step of either: budget, session, cost, JSON answers
+src/agent.ts      one stage = one AI SDK tool loop
 src/models.ts     providers, --model parsing, prices
 src/tools.ts      Read, Grep, Glob, Edit, Write, Bash and the rules they check
-src/sandbox.ts    scrubbed environment and OS sandbox for the builder's commands
+src/shell.ts      shell parser and the command rules
+src/sandbox.ts    scrubbed environment and OS sandbox
+src/git.ts        the git work Keel does itself
 src/mcp.ts        MCP servers from keel.config.json
-src/config.ts     keel.config.json, per-stage MCP selection
+src/config.ts     keel.config.json
 src/state.ts      .keel/<feature>/ files and state.json
-src/replay.ts     replay and scoring
-src/update.ts     update notice and `keel update`
-src/usage.ts      token, cost and cache accounting
 prompts/          stage prompts
+demo/             the scripted model behind `npm run demo` and the end-to-end test
 bench/            replay benchmark: cases, PRDs, results
-examples/         todo-cli and its PRD, for live runs
-docs/design.md    why it's built this way
+examples/         todo-cli and its PRD, for the demo and live runs
 skills/           Claude Code plugin commands (/keel:plan, …)
 .claude-plugin/   plugin + marketplace manifests (this repo is both)
 ```
