@@ -70,15 +70,16 @@ npm i -g @garimatanejaa/keel
 keel --version
 ```
 
-Or straight from GitHub (it builds itself on install):
+Or from source, for what's on `main`:
 
 ```bash
-npm i -g github:garimatanejaa/keel
+git clone https://github.com/garimatanejaa/keel && cd keel
+npm install && npm install -g .
 ```
 
 You need Node 22+, git, the [GitHub CLI](https://cli.github.com/) (`gh`) for `keel pr`, and an API key for the model provider you use (see [Pick a model](#pick-a-model)).
 
-**Update:** `keel update` (or re-run the GitHub install above). Keel also tells you, at most once a day, when a newer version is out (set `KEEL_NO_UPDATE_CHECK=1` to turn that off).
+**Update:** `keel update` (from source: `git pull && npm install`). Keel also tells you, at most once a day, when a newer version is out (set `KEEL_NO_UPDATE_CHECK=1` to turn that off).
 
 ### In Claude Code
 
