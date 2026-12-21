@@ -24,10 +24,10 @@ flowchart LR
 
 ## 1. Stage order lives in code, not in a prompt
 
-One agent with a long prompt ("first ask questions, then plan, then build…") can skip steps, merge them or loop. Keel runs each stage as its own tool loop (`src/agent.ts`) and puts the order, the plan gate and the budgets in plain TypeScript (`src/pipeline.ts`). That gives:
+One agent with a long prompt ("first ask questions, then plan, then build…") can skip steps, merge them or loop. Keel runs each stage as its own tool loop (`src/agent.ts`) and puts the order, the plan gate and the budgets in plain TypeScript (`src/plan.ts`, `src/build.ts`). That gives:
 
 - **A real gate.** Nothing in the repo changes before `keel approve plan`. It's an `if`, not an instruction the model might ignore.
-- **Resumability.** Each stage writes its output to `.keel/<feature>/` and updates `state.json`, so a crash, a budget stop or a closed laptop resumes at the stage that didn't finish (`keel resume`).
+- **Resumability.** Each stage writes its output to `.keel/<feature>/` and updates `state.json`, so a crash, a budget stop or a closed laptop resumes at the stage that didn't finish (`keel resume`), in the session it had if there is one.
 - **Least privilege per stage.** Planning stages and the reviewer get only Read, Grep and Glob. Only the builder gets Edit, Write and Bash.
 
 The cost is less flexibility: a stage can't decide to skip ahead. For PRD-sized work that's the point.
@@ -38,7 +38,11 @@ The plan is plain markdown (`spec.md`, `impact-map.md`, `sizing.md`, `design.md`
 
 ## 3. A builder and a separate reviewer
 
-The reviewer never continues the builder's session. It starts fresh, sees only the plan, the conventions, the diff and the lint/test results, and returns a JSON verdict with issues by severity. A reviewer that has read the builder's reasoning tends to agree with it. Keel commits only when the verdict is `pass` **and** the checks are green, and stops after `maxReviewRounds`.
+The reviewer never continues the builder's session. It starts fresh, sees only the plan, the conventions, the diff and the lint/test results, and returns a JSON verdict with issues by severity. A reviewer that has read the builder's reasoning tends to agree with it. Keel commits only when the verdict is `pass`, no blocking issue is listed **and** the checks are green: the verdict is the model's, but the rule is code. It stops after `maxReviewRounds`; after that, a person can fix the worktree by hand and have it reviewed as it is.
+
+The reviewer's diff is taken against the commit the branch started from, not the branch's current tip. Teammates keep committing while Keel builds, and their work would otherwise show up as deletions.
+
+A model sometimes ends an answer with JSON that doesn't parse or doesn't fit. Each answer is checked against a schema, and the agent is told what's wrong and asked once more in the same session, which costs a fraction of running the stage again.
 
 Agents never commit, push, merge or call GitHub. Keel does the git work itself, and only `keel pr` pushes.
 
@@ -48,12 +52,18 @@ Since the move to Vercel's AI SDK (section 7), Read, Grep, Glob, Edit, Write and
 
 | Layer | What it does | What it isn't |
 |---|---|---|
-| Path rules | Every file tool resolves paths (following symlinks) and refuses anything outside the checkout or worktree, and any edit to the PRD | — |
-| Command check | Parses the builder's shell commands into simple commands (through `&&`, pipes, `$(…)`, backticks and `bash -c`), finds the real program behind `env`, `timeout` and friends, and blocks git push/commit/merge/history rewrites, `gh`, `sudo`, `eval`, and `cd`, `rm`, `cp` or redirects that leave the worktree | A security boundary. It's a guardrail that explains itself to the agent; a shell can always say things another way |
-| No credentials | The builder's commands, and the lint/test checks after them, run with API keys, tokens and agent sockets stripped from the environment, and with git and gh unable to prompt | — |
-| OS sandbox | Where available (`sandbox-exec` on macOS, bubblewrap on Linux), commands run with the filesystem read-only except the worktree, temp folders and package caches. `build.sandbox: required` refuses to build without one; `build.network: false` cuts the network | Available on Windows, or on Linux without bubblewrap (Keel warns) |
+| OS sandbox (`src/sandbox.ts`) | `sandbox-exec` on macOS, bubblewrap on Linux. The filesystem is read-only except the worktree, temp folders and package caches; the usual credential files and the Docker socket are hidden. `build.sandbox: required` refuses to build without one; `build.network: false` cuts the network, except for servers the tests start themselves | Available on Windows, or on Linux without bubblewrap (Keel warns) |
+| No credentials | The builder's commands, and the setup, lint and test commands, get an environment without API keys, tokens, agent sockets, URLs with passwords or git credential helpers | A way to hide what's in the repo itself |
+| Path rules (`src/paths.ts`) | File tools resolve paths, following symlinks even when they dangle, and refuse anything outside the checkout or worktree, git's own files, secret-looking files and the PRD | A limit on Bash: that's the sandbox's job |
+| Command check (`src/shell.ts`) | A small shell parser finds every program a command would run, through quotes, loops, substitutions, here-documents and wrappers like `env`, `timeout`, `xargs` and `find -exec`. git is an allowlist of commands that look | A security boundary. It explains itself to the agent, which can then do the job another way; a shell can always say things another way |
 
-The lint and test checks are included because the builder can change what `npm test` runs.
+Three choices worth explaining:
+
+- **A parser instead of patterns.** The first version split commands on `;` and `&&`. It missed `for …; do git push; done` and refused `grep "eval|source"`. False refusals matter as much as misses, because each one costs the agent a turn.
+- **Installed isn't the same as working.** Some systems ship bubblewrap but forbid the user namespaces it needs, and then every command fails. Keel tries the sandbox once before a build and falls back (or refuses, with `required`) with the reason.
+- **Keel's own git is the soft spot.** It runs outside the sandbox with the person's credentials, in a folder the builder has been editing. A repo that keeps its hooks in `.husky/` would run a builder-written `pre-commit` there. So Keel's git runs with hooks and fsmonitor off, and first checks that the worktree's `.git` file still points at this repo. The cost: a `pre-push` hook doesn't run either, which Git LFS relies on.
+
+MCP servers are outside all of this: their tools do what the server does. `keel.tools` limits which of them a stage gets.
 
 ## 5. Prompt caching by design, and measured
 
@@ -67,7 +77,11 @@ A session isn't reused across models (one provider can't continue another's hist
 
 ## 6. Budgets
 
-`maxCostUsd` (per feature), `maxTurnsPerStage`, `maxBuildTurns` and `maxReviewRounds` stop a run cleanly; `keel resume` carries on after the limit is raised. A model with no known price still runs, but Keel warns that the cost budget can't stop it.
+`maxCostUsd` (per feature), `maxTurnsPerStage`, `maxBuildTurns` and `maxReviewRounds` stop a run cleanly; `keel resume` carries on after the limit is raised. The cost is checked after every request, so a run goes over by at most one, and a stage that failed still counts. An answer that uses up the last of the budget is kept.
+
+Some money is saved by looking first: the API key and base branch are checked before planning and the git identity before building, and the repo's own checks run on the untouched worktree before a build. If they already fail, no round could ever pass.
+
+A model with no known price still runs, but Keel warns that the cost budget can't stop it.
 
 ## 7. From the Claude Agent SDK to Vercel's AI SDK
 
@@ -81,4 +95,10 @@ Limits worth knowing: impact-map recall measures planning, not code quality; the
 
 ## 9. Testing without a model
 
-`npm test` never calls a model. A fake language model answers each stage with what Keel expects, so the tests cover the parts that must not depend on a model: the guard and the sandbox, session chaining and fallbacks, cost arithmetic, budget stops, the plan gate, and a real builder ⇄ reviewer round that edits files in a worktree. Live runs with real keys are a separate GitHub Actions workflow (`.github/workflows/live.yml`) with the keys kept as repo secrets.
+`npm test` never calls a real model, and covers three levels:
+
+- **Rules** that must not depend on a model: the shell parser and guard, the sandbox (against real `bwrap` or `sandbox-exec`), cost arithmetic, config, answer parsing.
+- **The pipeline** with a fake language model but real worktrees, tools and checks: session chaining, budget stops, resuming at every awkward point, what counts as a pass, and what a hostile builder can't do.
+- **End to end:** the real `keel` command takes `examples/prds/due-dates.md` to a PR. A local server speaks Anthropic's HTTP format and answers from a script (`demo/`), including a real bug for the reviewer to send back. The OpenAI and Gemini formats get the same tool loop.
+
+What this can't show is how good a real model's plans and code are. That's what replay and the live workflow (`.github/workflows/live.yml`, with keys kept as repo secrets) are for.
