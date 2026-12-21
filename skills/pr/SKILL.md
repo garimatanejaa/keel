@@ -2,7 +2,7 @@
 name: pr
 description: Push a built Keel branch and open its pull request. Use only when the user runs /keel:pr.
 disable-model-invocation: true
-argument-hint: [feature]
+argument-hint: "[feature]"
 allowed-tools: Bash(keel pr:*), Bash(keel status), Bash(command -v keel), Bash(gh auth status)
 ---
 

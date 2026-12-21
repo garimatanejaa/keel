@@ -10,6 +10,7 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         node: [22, 24]
@@ -20,9 +21,14 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - name: Install bubblewrap (so the sandbox tests run on Linux)
+      - name: Install bubblewrap, and let it create user namespaces
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: npm ci
-      - run: npm test # builds, then runs the unit and CLI tests (no model calls)
-      - run: node dist/cli.js --version
+      - run: npm run lint
+      - run: npm test # builds, then runs everything from unit tests to PRD → PR (no real model calls)
+        env:
+          KEEL_EXPECT_SANDBOX: "1" # the sandbox tests must run here, not be skipped
+      - run: npm run demo
