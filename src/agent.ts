@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { APICallError, isStepCount, ToolLoopAgent, wrapLanguageModel, type ModelMessage, type ToolSet } from "ai";
+import { APICallError, isStepCount, ToolLoopAgent, wrapLanguageModel, type ModelMessage, type ToolSet, type UserContent } from "ai";
 import { mcpServersFor, modelFor, type KeelConfig, type StageName } from "./config.js";
 import { log } from "./log.js";
 import { connectMcp } from "./mcp.js";
@@ -22,6 +22,8 @@ export interface StageRun {
   config: KeelConfig;
   system: string;
   prompt: string;
+  /** Put ahead of the prompt when a session starts (the design's screens). A continued session has it already. */
+  opening?: Exclude<UserContent, string>;
   cwd: string;
   access: Access;
   maxTurns?: number;
@@ -185,7 +187,8 @@ async function runOnce(run: StageRun): Promise<StageResult> {
   const mcp = await connectMcp(mcpServersFor(run.config, run.stage, { noMcp: run.noMcp }), run.cwd);
   const tools = logged({ ...mcp.tools, ...localTools(run.cwd, run.access, run.protectedPaths, run.shell ?? run.config.build) });
   const maxTurns = run.maxTurns ?? run.config.budgets.maxTurnsPerStage;
-  const messages: ModelMessage[] = [...history, { role: "user", content: run.prompt }];
+  const opening = history.length === 0 ? (run.opening ?? []) : [];
+  const messages: ModelMessage[] = [...history, { role: "user", content: opening.length ? [...opening, { type: "text", text: run.prompt }] : run.prompt }];
 
   const said: ModelMessage[] = [];
   let usage: Usage = ZERO;

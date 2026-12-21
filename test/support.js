@@ -46,6 +46,7 @@ export function fakeModel(respond) {
         firstPrompt: textOf(users[0]),
         userTurns: users.length,
         afterTool: messages[messages.length - 1].role === "tool",
+        pictures: users.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((p) => p.type === "file").map((p) => p.data?.data ?? p.data),
         toolResults: messages.filter((m) => m.role === "tool").flatMap((m) => m.content),
         tools: (options.tools ?? []).map((t) => t.name),
       };

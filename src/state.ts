@@ -4,8 +4,8 @@ import type { Usage } from "./usage.js";
 
 /**
  * Everything about a feature lives in .keel/<slug>/ as plain files:
- * prd.md, questions.md, spec.md, impact-map.md/.json, sizing.md, design.md,
- * review-<n>.json, state.json. No database: the folder is the database.
+ * prd.md, screens/ and screens.md (the design, if there is one), questions.md, spec.md,
+ * impact-map.md/.json, sizing.md, design.md, review-<n>.json, state.json. No database: the folder is the database.
  */
 
 export type Phase =
@@ -40,11 +40,15 @@ export interface FeatureState {
   title?: string;
   /** The PRD's path inside the repo, if it lives there. Agents may never edit it. */
   prdSource?: string;
+  /** The design's pictures, as files in screens/. Every new session starts with them. */
+  screens?: Array<{ name: string; file: string }>;
+  /** Keel wrote prd.md itself, from the design, so the person is asked to check it. */
+  prdDrafted?: boolean;
   /** sha256 of each plan file as Keel wrote it, to spot the person's edits at the gate. */
   planHashes?: Record<string, string>;
   /** Plan files the person edited before approving. Builder and reviewer are told design.md wins. */
   editedPlanFiles?: string[];
-  /** Keel session per step ("questions", "spec", "map", "size", "design", "build"), for reuse. Kept in .keel/sessions/. */
+  /** Keel session per step ("prd", "questions", "spec", "map", "size", "design", "build"), for reuse. Kept in .keel/sessions/. */
   sessions?: Record<string, string>;
   /** The step that was cut short (budget, turns, a crash), so the next run carries on in its session. */
   interrupted?: string;
@@ -82,16 +86,19 @@ export function slugify(text: string) {
   return RESERVED.has(slug) ? `${slug}-feature` : slug || "feature";
 }
 
+export function checkUnused(root: string, slug: string) {
+  if (existsSync(join(featureDir(root, slug), "state.json"))) {
+    throw new Error(`Feature "${slug}" already exists. Use \`keel resume ${slug}\` or pick another --name.`);
+  }
+}
+
 export function createFeature(
   root: string,
   slug: string,
   extra: Pick<FeatureState, "repoPath" | "baseRef"> & Partial<FeatureState>,
 ): FeatureState {
-  const dir = featureDir(root, slug);
-  if (existsSync(join(dir, "state.json"))) {
-    throw new Error(`Feature "${slug}" already exists. Use \`keel resume ${slug}\` or pick another --name.`);
-  }
-  mkdirSync(dir, { recursive: true });
+  checkUnused(root, slug);
+  mkdirSync(featureDir(root, slug), { recursive: true });
   const now = new Date().toISOString();
   const state: FeatureState = { slug, phase: "new", createdAt: now, updatedAt: now, costUsd: 0, reviewRounds: 0, ...extra };
   saveState(root, state);
@@ -122,7 +129,7 @@ export function listFeatures(root: string): FeatureState[] {
 /** The most recently touched feature, so `keel resume` works without a name. */
 export function latestFeature(root: string): string {
   const [latest] = listFeatures(root);
-  if (!latest) throw new Error("No features yet. Start one with `keel plan <prd.md>`.");
+  if (!latest) throw new Error("No features yet. Start one with `keel plan <prd.md or Figma link>`.");
   return latest.slug;
 }
 

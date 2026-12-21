@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, readFileSync } from "node:fs";
+import { copyFileSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { Command } from "commander";
 import { runBuild } from "./build.js";
@@ -10,10 +10,11 @@ import { checkRepo, currentBranch, hasChanges } from "./git.js";
 import { init } from "./init.js";
 import { c, log, setLogFile } from "./log.js";
 import { resolveModel } from "./models.js";
-import { answerQuestions, approvePlan, runPlan } from "./plan.js";
+import { answerQuestions, approvePlan, runPlan, titleOf } from "./plan.js";
 import { openPr } from "./pr.js";
 import { continueReplay, runReplay } from "./replay.js";
-import { createFeature, featureDir, KEEL_DIR, latestFeature, listFeatures, loadState, slugify, type FeatureState } from "./state.js";
+import { loadDesign, readSources, saveDesign } from "./screens.js";
+import { checkUnused, createFeature, featureDir, KEEL_DIR, latestFeature, listFeatures, loadState, saveState, slugify, type FeatureState } from "./state.js";
 import type { Run } from "./steps.js";
 import { latestVersion, newer, notifyIfOutdated, PACKAGE } from "./update.js";
 import { add, cacheHitRate, pct, ZERO } from "./usage.js";
@@ -54,30 +55,35 @@ program
 
 program
   .command("plan")
-  .argument("<prd>", "path to the PRD (markdown)")
-  .option("-n, --name <slug>", "feature name (defaults to the PRD's file name)")
+  .argument("<source...>", "a PRD (markdown), a design (a Figma link in quotes, or an image), or both")
+  .option("-n, --name <slug>", "feature name (defaults to the PRD's file name, or the screen's name)")
   .option("-y, --yes", "don't ask questions; Keel records its assumptions instead")
   .option("--no-mcp", "use only built-in tools on the local checkout")
   .option("-m, --model <model>", MODEL_HELP)
-  .description("run Understand → Map → Size → Design, then stop at the plan gate")
-  .action(async (prd: string, opts: { name?: string; yes?: boolean; mcp: boolean; model?: string }) => {
+  .description("run Understand → Map → Size → Design, then stop at the plan gate. Given only a design, Keel writes the PRD first")
+  .action(async (given: string[], opts: { name?: string; yes?: boolean; mcp: boolean; model?: string }) => {
     const cfg = config(opts);
-    if (!existsSync(prd)) throw new Error(`No such file: ${prd}`);
+    const sources = readSources(given);
     checkRepo(cfg.repo.path, cfg.repo.baseBranch);
-    const slug = slugify(opts.name ?? basename(prd));
-    const firstLine = readFileSync(prd, "utf8").split("\n").find((l) => l.trim()) ?? slug;
-    const inRepo = relative(cfg.repo.path, resolve(prd));
+    const prd = sources.find((s) => s.kind === "prd")?.path;
+    const named = opts.name ?? (prd && basename(prd));
+    if (named) checkUnused(root, slugify(named)); // before spending one of Figma's few reads
+    const design = await loadDesign(sources);
+    const slug = slugify(named ?? design?.title ?? "");
+    const inRepo = prd ? relative(cfg.repo.path, resolve(prd)) : "..";
     const state = createFeature(root, slug, {
       repoPath: cfg.repo.path,
       baseRef: cfg.repo.baseBranch,
       nonInteractive: Boolean(opts.yes),
       noMcp: !opts.mcp,
-      title: firstLine.replace(/^#+\s*/, "").slice(0, 72),
+      title: (prd ? titleOf(readFileSync(prd, "utf8")) : design?.title) ?? slug,
       prdSource: inRepo.startsWith("..") || isAbsolute(inRepo) ? undefined : inRepo,
     });
-    copyFileSync(prd, join(featureDir(root, slug), "prd.md"));
     setLogFile(join(featureDir(root, slug), "run.log"));
     log.ok(`Feature ${c.bold(slug)} → ${join(KEEL_DIR, slug)}/`);
+    if (prd) copyFileSync(prd, join(featureDir(root, slug), "prd.md"));
+    if (design) saveDesign(root, state, design);
+    saveState(root, state);
     const branch = currentBranch(cfg.repo.path);
     if (branch !== cfg.repo.baseBranch || hasChanges(cfg.repo.path)) {
       log.warn(`Planning reads the files as they are now (${branch ?? "a detached commit"}${hasChanges(cfg.repo.path) ? ", with uncommitted changes" : ""}), but the build starts from ${cfg.repo.baseBranch}.`);

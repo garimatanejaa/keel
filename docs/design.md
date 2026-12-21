@@ -36,6 +36,17 @@ The cost is less flexibility: a stage can't decide to skip ahead. For PRD-sized 
 
 The plan is plain markdown (`spec.md`, `impact-map.md`, `sizing.md`, `design.md`). At the gate Keel hashes the files to notice which ones the person changed, and the builder and reviewer are told that `design.md` is the final word wherever it disagrees with the spec or the map. When the design plans changes the map didn't list, Keel adds those files to the impact map itself, so the map always describes what will be built and replay scores stay fair.
 
+### Starting from a design
+
+A frontend team often has a Figma file and no PRD. Given only a design, Keel writes the PRD as an extra first step, and everything after it is the same pipeline.
+
+- **A PRD, not a shortcut past it.** The design could go straight into the spec. But a picture answers *what it looks like* and is silent on *what happens when it fails*, and a written PRD makes that gap visible while it's cheap. The prompt keeps "what the screens show" apart from "not in the design", and the questions start from the second list.
+- **Nobody has read it yet.** So the first question is always whether that PRD is right. It isn't a new gate: the answer travels with the others, and edits to the file count, because every stage gets the current text.
+- **Figma's REST API, not its MCP server.** The hosted MCP server only lets in clients from Figma's own catalogue, and the local one needs the desktop app and a paid seat. A read-only personal token works for any tool. The cost: Keel turns Figma's layers into text itself (`src/figma.ts`), and has to live within two requests per link, since a View seat gets 20 a month.
+- **Pictures and layers.** The picture shows the layout; the layers give exact text, sizes, colours and the names of styles and components, which are what the code has to match. Both open every *new* session and are never repeated in a continued one, so they're paid for once per conversation and cached after that.
+
+What it doesn't do: run the app and compare a screenshot with the design. The reviewer judges the code, and is told to say what it can't judge.
+
 ## 3. A builder and a separate reviewer
 
 The reviewer never continues the builder's session. It starts fresh, sees only the plan, the conventions, the diff and the lint/test results, and returns a JSON verdict with issues by severity. A reviewer that has read the builder's reasoning tends to agree with it. Keel commits only when the verdict is `pass`, no blocking issue is listed **and** the checks are green: the verdict is the model's, but the rule is code. It stops after `maxReviewRounds`; after that, a person can fix the worktree by hand and have it reviewed as it is.

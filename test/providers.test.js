@@ -20,6 +20,7 @@ const PROVIDERS = {
     answer: { content: [{ type: "text", text: "it says hi" }], stop_reason: "end_turn" },
     wrap: (part) => ({ id: "m", type: "message", role: "assistant", model: "m", stop_sequence: null, usage: { input_tokens: 10, cache_read_input_tokens: 90, cache_creation_input_tokens: 0, output_tokens: 5 }, ...part }),
     toolNames: (body) => body.tools.map((t) => t.name),
+    pictures: (body) => body.messages.flatMap((m) => m.content).filter((p) => p.type === "image").map((p) => [p.source.media_type, p.source.data]),
   },
   openai: {
     env: { OPENAI_API_KEY: "k-openai" },
@@ -30,6 +31,7 @@ const PROVIDERS = {
     answer: { output: [{ type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "it says hi", annotations: [] }] }] },
     wrap: (part) => ({ id: "resp_1", object: "response", created_at: 1, status: "completed", model: "m", error: null, incomplete_details: null, usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 90 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 105 }, ...part }),
     toolNames: (body) => body.tools.map((t) => t.name),
+    pictures: (body) => body.input.flatMap((m) => m.content ?? []).filter((p) => p.type === "input_image").map((p) => p.image_url.match(/^data:(.*);base64,(.*)$/).slice(1)),
   },
   google: {
     env: { GOOGLE_GENERATIVE_AI_API_KEY: "k-google" },
@@ -40,6 +42,7 @@ const PROVIDERS = {
     answer: { candidates: [{ content: { role: "model", parts: [{ text: "it says hi" }] }, finishReason: "STOP" }] },
     wrap: (part) => ({ usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 90, candidatesTokenCount: 5, totalTokenCount: 105 }, ...part }),
     toolNames: (body) => body.tools.flatMap((t) => t.functionDeclarations ?? []).map((t) => t.name),
+    pictures: (body) => body.contents.flatMap((m) => m.parts).filter((p) => p.inlineData).map((p) => [p.inlineData.mimeType, p.inlineData.data]),
   },
 };
 
@@ -69,7 +72,7 @@ async function stageOn(name, respond, check) {
     writeFileSync(join(root, "hello.txt"), "hi there\n");
     config.model = `${name}:m`;
     config.pricing = { [config.model]: { input: 1, output: 10, cacheRead: 0.1 } };
-    const result = await runStage({ stage: "map", config, system: "sys", prompt: "What does hello.txt say?", cwd: root, access: "read" });
+    const result = await runStage({ stage: "map", config, system: "sys", opening: [{ type: "file", mediaType: "image/png", data: "iVBORw0KGgo=" }], prompt: "What does hello.txt say?", cwd: root, access: "read" });
     check(result, seen, existsSync(runLog) ? readFileSync(runLog, "utf8").trim().split("\n") : []);
   } finally {
     setLogFile(null);
@@ -80,13 +83,13 @@ async function stageOn(name, respond, check) {
 }
 
 for (const [name, api] of Object.entries(PROVIDERS)) {
-  test(`${name}: tools go out, a tool call runs, and usage is priced with cache reads apart`, async () => {
+  test(`${name}: tools and pictures go out, a tool call runs, and usage is priced with cache reads apart`, async () => {
     await stageOn(name, (n) => ({ body: api.wrap(n === 1 ? api.call : api.answer) }), (result, seen) => {
-
       assert.deepEqual([result.ok, result.text, result.turns], [true, "it says hi", 2]);
       assert.deepEqual(seen.map((s) => s.path), [api.path, api.path]);
       assert.equal(seen[0].key, Object.values(api.env)[0]);
       assert.deepEqual(api.toolNames(seen[0].body).sort(), ["Glob", "Grep", "Read"]);
+      for (const { body } of seen) assert.deepEqual(api.pictures(body), [["image/png", "iVBORw0KGgo="]]);
       assert.match(JSON.stringify(seen[1].body), /hi there/, "the tool's result went back");
       assert.deepEqual({ ...result.usage, costUsd: 0 }, { costUsd: 0, input: 20, output: 10, cacheRead: 180, cacheWrite: 0 });
       assert.ok(Math.abs(result.usage.costUsd - (20 * 1 + 10 * 10 + 180 * 0.1) / 1e6) < 1e-9);
