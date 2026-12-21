@@ -2,7 +2,7 @@
 name: approve
 description: Approve a Keel plan so it can be built. Use only when the user runs /keel:approve.
 disable-model-invocation: true
-argument-hint: [feature]
+argument-hint: "[feature]"
 allowed-tools: Bash(keel approve:*), Bash(command -v keel)
 ---
 

@@ -1,15 +1,19 @@
 {
   "name": "@garimatanejaa/keel",
   "version": "0.3.1",
-  "publishConfig": { "access": "public" },
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "PRD in, reviewed pull request out. An agent pipeline on Vercel's AI SDK, for Claude, GPT and Gemini.",
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit",
+    "lint": "biome lint --error-on-warnings",
     "test": "npm run build && node --test 'test/*.test.js'",
+    "demo": "npm run build --silent && node demo/run.mjs",
     "version": "node scripts/sync-plugin-version.js && git add .claude-plugin/plugin.json",
-    "release": "npm test && npm version",
+    "release": "npm run lint && npm test && npm version",
     "prepare": "npm run build"
   },
   "license": "MIT",
@@ -23,6 +27,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
@@ -50,14 +55,16 @@
   },
   "author": "Garima Taneja",
   "keywords": [
+    "ai-agents",
+    "code-review",
+    "prd",
+    "cli",
     "claude",
     "openai",
     "gemini",
     "ai-sdk",
-    "agent",
-    "prd",
-    "code-review",
-    "cli",
-    "claude-code"
+    "mcp",
+    "claude-code",
+    "developer-tools"
   ]
 }
