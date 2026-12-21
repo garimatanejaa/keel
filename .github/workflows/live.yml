@@ -1,0 +1,128 @@
+name: live
+# Runs Keel against real models, with the API keys stored as this repo's Actions secrets.
+# Nothing here pushes, opens a PR or publishes: results are uploaded as workflow artifacts.
+#
+#   smoke  — plan → approve → build on examples/todo-cli, once per provider whose key is set,
+#            recorded as an asciinema cast (turn it into a GIF with `agg demo.cast demo.gif`)
+#   bench  — the replay benchmark (bench/cases.json) on every provider whose key is set
+#
+# Start it from the Actions tab (Run workflow), or add the label "live-run" (smoke) or
+# "live-bench" (bench) to a pull request from this repo.
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "smoke or bench"
+        default: smoke
+        type: choice
+        options: [smoke, bench]
+      max_cost:
+        description: "USD cap per run (smoke) or per replay (bench)"
+        default: "5"
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  KEEL_NO_UPDATE_CHECK: "1"
+  CLAUDE_MODEL: anthropic:claude-sonnet-5-5
+  GPT_MODEL: openai:gpt-6.2-sol
+  GEMINI_MODEL: google:gemini-3.5-flash
+
+jobs:
+  models:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'live-run' || github.event.label.name == 'live-bench'
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.pick.outputs.list }}
+      job: ${{ steps.pick.outputs.job }}
+    steps:
+      - id: pick
+        env:
+          HAS_ANTHROPIC: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          HAS_OPENAI: ${{ secrets.OPENAI_API_KEY != '' }}
+          HAS_GOOGLE: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY != '' }}
+          LABEL: ${{ github.event.label.name }}
+          INPUT_JOB: ${{ inputs.job }}
+        run: |
+          list=()
+          [ "$HAS_ANTHROPIC" = true ] && list+=("\"$CLAUDE_MODEL\"")
+          [ "$HAS_OPENAI" = true ] && list+=("\"$GPT_MODEL\"")
+          [ "$HAS_GOOGLE" = true ] && list+=("\"$GEMINI_MODEL\"")
+          if [ ${#list[@]} -eq 0 ]; then
+            echo "::error::No API key secrets are set. Add ANTHROPIC_API_KEY, OPENAI_API_KEY and/or GOOGLE_GENERATIVE_AI_API_KEY in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          echo "list=[$(IFS=,; echo "${list[*]}")]" >> "$GITHUB_OUTPUT"
+          job="${INPUT_JOB:-smoke}"
+          [ "$LABEL" = live-bench ] && job=bench
+          echo "job=$job" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    needs: models
+    if: needs.models.outputs.job == 'smoke'
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJSON(needs.models.outputs.list) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install bubblewrap and asciinema
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap asciinema
+      - run: npm ci && npm run build
+      - name: Plan, approve and build examples/todo-cli
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          KEEL_LIVE_MAX_COST: ${{ inputs.max_cost || '5' }}
+          MODEL: ${{ matrix.model }}
+        run: |
+          name="${MODEL%%:*}"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+          mkdir -p "live/$name"
+          FORCE_COLOR=1 asciinema rec --quiet --idle-time-limit 1 --cols 110 --rows 32 --command "scripts/live-run.sh '$MODEL' 'live/$name'; echo \$? > live/$name/exit-code" "live/$name/demo.cast"
+          exit "$(cat "live/$name/exit-code")"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-${{ env.NAME }}
+          path: live/
+
+  bench:
+    needs: models
+    if: needs.models.outputs.job == 'bench'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci && npm run build
+      - name: Replay benchmark
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          MODELS: ${{ join(fromJSON(needs.models.outputs.list), ',') }}
+          MAX_COST: ${{ inputs.max_cost || '4' }}
+        run: node scripts/bench.mjs --models "$MODELS" --max-cost "$MAX_COST" --out bench-out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench
+          path: bench-out/

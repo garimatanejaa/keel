@@ -1,0 +1,13 @@
+{
+  "about": "Features that already shipped in public repos. Each PRD was written afterwards from the commit's description and behaviour, without naming files. Keel plans from the commit before the change and its impact map is scored against the real diff.",
+  "cases": [
+    { "name": "quell-s3-bounded-memory", "repo": "https://github.com/garimatanejaa/quell", "commit": "fee7157", "language": "Go" },
+    { "name": "quell-s3-date-hour-paths", "repo": "https://github.com/garimatanejaa/quell", "commit": "176e332", "language": "Go" },
+    { "name": "quell-ui", "repo": "https://github.com/garimatanejaa/quell", "commit": "a1775aa", "language": "Go" },
+    { "name": "quell-fix-check", "repo": "https://github.com/garimatanejaa/quell", "commit": "eaca855", "language": "Go" },
+    { "name": "quell-sampling-suggestions", "repo": "https://github.com/garimatanejaa/quell", "commit": "d5b98bb", "language": "Go" },
+    { "name": "quell-thread-ids", "repo": "https://github.com/garimatanejaa/quell", "commit": "78f1f9e", "language": "Go" },
+    { "name": "owlery-refresh-interval-and-cost", "repo": "https://github.com/garimatanejaa/owlery", "commit": "ac77943", "language": "JavaScript" },
+    { "name": "pocket-box-bricks-and-themes", "repo": "https://github.com/garimatanejaa/pocket-box", "commit": "91bc183", "language": "JavaScript" }
+  ]
+}
