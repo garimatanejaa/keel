@@ -5,12 +5,22 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { execute, runCommand } from "../dist/exec.js";
+import { excerpt, execute, runCommand } from "../dist/exec.js";
 import { DEFAULT_POLICY, launchFor, sandboxStatus, scrubbedEnv, seatbeltProfile } from "../dist/sandbox.js";
 
 process.env.NO_COLOR = "1";
 const folder = () => mkdtempSync(join(tmpdir(), "keel-sandbox-"));
 const here = sandboxStatus(folder());
+/** A folder that's neither temporary nor a cache, so the sandbox shouldn't let anything write there. Null where Keel is building itself: its sandbox already says no. */
+function outsideFolder(t) {
+  try {
+    return mkdtempSync(join(homedir(), ".keel-sandbox-test-"));
+  } catch (e) {
+    if (process.env.KEEL_EXPECT_SANDBOX) throw e;
+    t.skip(`can't write to the home folder here (${e.code})`);
+    return null;
+  }
+}
 const skip = !here.sandbox && `no OS sandbox on this machine: ${here.reason}`;
 
 test("environment: no API keys, tokens or passwords, whatever they're called", () => {
@@ -56,6 +66,20 @@ test("commands: no input to wait for, and a timeout ends everything they started
   assert.ok(Date.now() - started < 5_000);
 });
 
+test("excerpt: a failure in the middle of long output is kept, with the totals at the end", () => {
+  const passing = (n) => Array.from({ length: n }, (_, i) => `ok ${i} - fine\n  ---\n  duration_ms: 1\n  ...`).join("\n");
+  const long = `${passing(300)}\nnot ok 301 - adds up\n  error: 'expected 4, got 5'\n${passing(300)}\n# fail 1`;
+  const shown = excerpt(long, 3000);
+  assert.ok(shown.length < 3300);
+  assert.match(shown, /^Failures:\nnot ok 301 - adds up\n {2}error: 'expected 4, got 5'/);
+  assert.match(shown, /# fail 1$/);
+  for (const line of ["--- FAIL: TestX (0.00s)", "FAILED tests/test_a.py::test_x - assert 1 == 2", "src/a.ts(3,1): error TS2322: no", "test a::b ... FAILED", "  ✖ adds up (2ms)", "error[E0308]: mismatched types"]) {
+    assert.match(excerpt(`${line}\n${passing(300)}`, 3000), /^Failures:/, line);
+  }
+  assert.equal(excerpt("short", 3000), "short");
+  assert.doesNotMatch(excerpt(passing(300), 3000), /Failures:/);
+});
+
 test("macOS profile: writes only to the allowed folders, credentials unreadable, .git file fixed", () => {
   const profile = seatbeltProfile(["/w/wt", "/tmp"], false, ["/home/x/.ssh"], ["/w/wt/.git"]);
   const at = (rule) => {
@@ -98,10 +122,11 @@ test("sandbox: this machine has one that works", { skip: !process.env.KEEL_EXPEC
   assert.ok(offline.sandbox, offline.reason);
 });
 
-test("sandbox: a command can write to its worktree and nowhere else", { skip }, async () => {
+test("sandbox: a command can write to its worktree and nowhere else", { skip }, async (t) => {
   const dir = folder();
   writeFileSync(join(dir, ".git"), "gitdir: /somewhere\n");
-  const outside = mkdtempSync(join(homedir(), ".keel-sandbox-test-"));
+  const outside = outsideFolder(t);
+  if (!outside) return;
   try {
     const out = await runCommand(dir, `echo ok > inside.txt; echo bad > ${JSON.stringify(join(outside, "x.txt"))}; echo "gitdir: /evil" > .git`, 20_000);
     assert.equal(readFileSync(join(dir, "inside.txt"), "utf8").trim(), "ok");
@@ -112,9 +137,10 @@ test("sandbox: a command can write to its worktree and nowhere else", { skip }, 
   }
 });
 
-test("sandbox: credential files can't be read, unless passFiles says so", { skip }, async () => {
+test("sandbox: credential files can't be read, unless passFiles says so", { skip }, async (t) => {
   const dir = folder();
-  const secrets = mkdtempSync(join(homedir(), ".keel-sandbox-test-"));
+  const secrets = outsideFolder(t);
+  if (!secrets) return;
   mkdirSync(join(secrets, "folder"));
   writeFileSync(join(secrets, "folder", "key"), "hunter2\n");
   writeFileSync(join(secrets, "token"), "hunter2\n");

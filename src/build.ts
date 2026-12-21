@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Review } from "./answers.js";
 import { CONFIG_FILE, mcpHints, type KeelConfig } from "./config.js";
-import { assertWorktree, checkIdentity, checkRepo, ensureWorktree, git, restoreFile, runCheck, stagedDiff, type CheckResult } from "./git.js";
+import { assertWorktree, checkIdentity, checkRepo, ensureWorktree, git, moveUnstarted, restoreFile, runCheck, stagedDiff, type CheckResult } from "./git.js";
 import { c, log } from "./log.js";
 import { looksSecret } from "./paths.js";
 import { context, prompt } from "./prompts.js";
@@ -163,9 +163,14 @@ function openWorktree({ config, state, root }: Run) {
   const worktree = state.worktree ?? join(root, ".keel", "worktrees", state.slug);
   if (ensureWorktree(repo, worktree, branch, state.baseRef)) {
     // A new folder has none of an earlier build's changes, so nothing it counted still holds.
-    Object.assign(state, { reviewRounds: 0, builtRound: undefined, reviewedTree: undefined, prepared: false, interrupted: undefined });
+    Object.assign(state, { reviewRounds: 0, builtRound: undefined, reviewedTree: undefined, prepared: false, interrupted: undefined, baseSha: undefined });
   }
   assertWorktree(repo, worktree, branch);
+  if (!state.prepared && state.baseSha) {
+    // Nothing is built yet, so start from where the base branch is now: its failing tests may just have been fixed.
+    moveUnstarted(worktree, state.baseSha, state.baseRef);
+    state.baseSha = undefined;
+  }
   const baseSha = state.baseSha ?? git(worktree, ["merge-base", state.baseRef, "HEAD"]);
   Object.assign(state, { branch, worktree, baseSha });
   saveState(root, state);
@@ -210,7 +215,7 @@ async function prepare(run: Run, worktree: string, shell: ShellPolicy, opts: Bui
       if (!result || result.ok) continue;
       throw new Error(
         `\`${command}\` already fails on ${state.baseRef}, before any change, so no build could pass:\n${result.output.trim()}\n` +
-          `Fix it${setupCommand ? "" : ", or set repo.setupCommand if the worktree needs an install first"}, then run \`keel build\` again (--skip-baseline builds anyway).`,
+          `Fix it on ${state.baseRef}${setupCommand ? "" : ", or set repo.setupCommand if the worktree needs an install first"}, then run \`keel build\` again (--skip-baseline builds anyway).`,
       );
     }
     if (lintCommand || testCommand) log.step(`checks pass on ${state.baseRef} before any change`);
