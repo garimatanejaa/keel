@@ -12,6 +12,7 @@ Rules:
 - Tests first: write or update the tests for each acceptance criterion, then the code.
 - Before writing any helper, search for an existing one and reuse it. If one almost fits, generalise it in place and keep its existing callers working; don't write a parallel copy.
 - Follow the conventions above and the style of the surrounding code.
+- If there are screens, build what they show: the same text, order, spacing and colours. Use the codebase's own components and style variables for it where they exist, and add new ones only where they don't.
 - Run the tests with `{{testCommand}}` and fix failures.
 - The worktree may already hold part of this work from an earlier round or a run that was cut short: check `git status` and `git diff` before you start.
 - Stay inside this worktree. Don't stage, commit, push or open PRs; Keel does that after review. Git is there to look with (`status`, `diff`, `log`, `show`).

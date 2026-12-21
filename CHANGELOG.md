@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+**Starts from a design too.** `keel plan "<Figma link>"` or `keel plan screenshot.png` writes the PRD from the design, asks you to check it, and goes on as usual. Every stage sees the screens, so the builder builds to them and the reviewer checks against them. A Figma link needs a read-only token in `FIGMA_TOKEN`; no desktop app or connector.
+
 ## 0.4.0
 
 **Runs on Claude, GPT and Gemini.** Keel moved from the Claude Agent SDK to Vercel's AI SDK. Pick a model with `--model`, `KEEL_MODEL` or `keel.config.json`. Needs Node 22+.

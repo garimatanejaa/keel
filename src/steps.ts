@@ -4,6 +4,7 @@ import { readAnswer } from "./answers.js";
 import type { KeelConfig, StageName } from "./config.js";
 import { c, log } from "./log.js";
 import type { ShellPolicy } from "./sandbox.js";
+import { screenParts } from "./screens.js";
 import { saveState, type FeatureState, type Phase } from "./state.js";
 import type { Access } from "./tools.js";
 import { add, describe, ZERO } from "./usage.js";
@@ -97,6 +98,7 @@ export async function runStep(run: Run, step: Step): Promise<StageResult> {
     system: SYSTEM,
     ...start,
     freshPrompt: step.prompt,
+    opening: screenParts(run.root, state),
     cwd: step.cwd,
     access: step.access,
     maxTurns: step.maxTurns,

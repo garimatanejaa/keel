@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { ANSWERS, dueDates } from "../demo/due-dates.mjs";
 import { CLI, makeProject } from "../demo/project.mjs";
 import { startScriptedModel } from "../demo/scripted-model.mjs";
+import { PNG, startFigma, TOKEN } from "./figma.fixture.mjs";
 
 test("PRD → questions → plan → gate → build ⇄ review → PR", async () => {
   const model = await startScriptedModel(dueDates);
@@ -105,5 +106,59 @@ test("a wrong setup is reported in one line, with an exit code scripts can use",
     assert.match((await keel("plan", "docs/due-dates.md", "--name", "again")).err, /There's no branch "trunk"/);
   } finally {
     await model.close();
+  }
+});
+
+test("a Figma link instead of a PRD: Keel reads the design, writes the PRD and stops for the person to check it", async () => {
+  const figma = await startFigma();
+  const model = await startScriptedModel(({ prompt }) => (prompt.includes("Stage: Understand (PRD)") ? "# Sign in with email\n\n## What changes\nPeople can sign in." : '```json\n{ "questions": [{ "question": "What happens on a wrong password?", "why": "The design shows no error" }] }\n```'));
+  const project = makeProject();
+  const { dir } = project;
+  const keel = (args, env = {}) =>
+    new Promise((done) => {
+      const child = spawn(process.execPath, [CLI, ...args], { cwd: dir, env: { ...project.env(model.url), NO_COLOR: "1", FIGMA_API_URL: figma.url, FIGMA_TOKEN: TOKEN, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (out += d));
+      child.on("close", (code) => done({ code, out }));
+    });
+  const link = "https://www.figma.com/design/KEY1/Shop-app?node-id=1-2&t=x";
+  const at = (...path) => join(dir, ".keel", "login", ...path);
+  try {
+    await keel(["init"]);
+    project.useScriptedModel();
+
+    // Without a token nothing is created, so the same command works once there is one.
+    const noToken = await keel(["plan", link], { FIGMA_TOKEN: "" });
+    assert.equal(noToken.code, 1);
+    assert.match(noToken.out, /needs a Figma token/);
+    assert.ok(!existsSync(join(dir, ".keel", "login")));
+    assert.equal(model.requests.length, 0);
+
+    const { code, out } = await keel(["plan", link]);
+    assert.equal(code, 0, out);
+    assert.match(out, /Feature login[\s\S]*1 screen\(s\): Login[\s\S]*wrote the PRD[\s\S]*2 question\(s\)[\s\S]*1\. Keel wrote the PRD from your design[\s\S]*2\. What happens on a wrong password/);
+    assert.match(readFileSync(at("prd.md"), "utf8"), /^# Sign in with email/);
+    assert.deepEqual(readFileSync(at("screens", "1-login.png")), PNG);
+    assert.match(readFileSync(at("screens.md"), "utf8"), /"Welcome back"/);
+    assert.ok(!`${out}${readFileSync(at("run.log"), "utf8")}${readFileSync(at("state.json"), "utf8")}`.includes(TOKEN));
+    assert.equal(JSON.parse(readFileSync(at("state.json"), "utf8")).title, "Sign in with email");
+    const picture = model.requests[0].body.messages[0].content.find((p) => p.type === "image");
+    assert.equal(picture.source.data, PNG.toString("base64"));
+
+    // The name is taken: with --name, that's found out before using up one of Figma's reads.
+    const reads = figma.requests.length;
+    assert.match((await keel(["plan", link, "--name", "login"])).out, /already exists/);
+    assert.equal(figma.requests.length, reads);
+
+    // A screenshot works the same, with no Figma at all. So does a PRD with its design beside it.
+    writeFileSync(join(dir, "Sign up.png"), PNG);
+    assert.match((await keel(["plan", "Sign up.png"], { FIGMA_TOKEN: "" })).out, /Feature sign-up[\s\S]*wrote the PRD/);
+    const both = await keel(["plan", "docs/due-dates.md", "Sign up.png"]);
+    assert.match(both.out, /Feature due-dates[\s\S]*1 screen\(s\)[\s\S]*1 question\(s\)/);
+    assert.ok(!both.out.includes("wrote the PRD"), "a PRD the person gave is used as it is");
+  } finally {
+    await model.close();
+    await figma.close();
   }
 });

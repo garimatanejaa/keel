@@ -6,19 +6,20 @@ import { mcpHints, type StageName } from "./config.js";
 import { DesignFiles, ImpactMap, mergeDesignFiles, normalize, predictedFiles } from "./impact.js";
 import { c, log } from "./log.js";
 import { context, prompt, type ContextParts } from "./prompts.js";
-import { featureDir, hasArtifact, readArtifact, saveState, writeArtifact, type FeatureState } from "./state.js";
+import { featureDir, hasArtifact, KEEL_DIR, readArtifact, saveState, writeArtifact, type FeatureState } from "./state.js";
 import { advance, required, runJsonStep, runStep, untilBudget, type Run, type Step } from "./steps.js";
 import { describe, ZERO } from "./usage.js";
 
 /**
  * Planning: Understand → Map → Size → Design, then the gate. It's ordinary code on purpose: stage
  * order, the gate, budgets and resume points never depend on what a model decides.
+ * A feature that starts from a design has no PRD yet, so Understand writes one first.
  *
  *   new → questions → answered → understood → mapped → sized → designed ◆ approved
  */
 
 /** The name each planning step has in state.json and `keel cost`, in order. */
-const ORDER = ["questions", "spec", "map", "size", "design"] as const;
+const ORDER = ["prd", "questions", "spec", "map", "size", "design"] as const;
 type PlanStep = (typeof ORDER)[number];
 
 /**
@@ -45,10 +46,20 @@ export async function runPlan(run: Run) {
 async function plan(run: Run) {
   const { state, root } = run;
   const read = (name: string) => readArtifact(root, state.slug, name);
+
+  if (state.phase === "new" && !hasArtifact(root, state.slug, "prd.md")) {
+    const draft = await runStep(run, planStep(run, "prd", "understand", "PRD writer", "understand-prd", {}));
+    writeArtifact(root, state.slug, "prd.md", draft.text);
+    state.prdDrafted = true;
+    state.title = titleOf(draft.text) ?? state.title;
+    saveState(root, state);
+    log.step(`wrote the PRD: ${join(KEEL_DIR, state.slug, "prd.md")}`);
+  }
   const prd = read("prd.md");
 
   if (state.phase === "new") {
-    const { questions } = required("questions", await runJsonStep(run, planStep(run, "questions", "understand", "PRD analyst", "understand-questions", { prd }), Questions));
+    const asked = required("questions", await runJsonStep(run, planStep(run, "questions", "understand", "PRD analyst", "understand-questions", { prd }), Questions)).questions;
+    const questions = state.prdDrafted && !state.nonInteractive ? [prdCheck(run), ...asked] : asked;
     writeArtifact(root, state.slug, "questions.json", JSON.stringify(questions, null, 2));
     if (questions.length === 0) answer(run, "_No open questions._");
     else if (state.nonInteractive) answer(run, assumeAll(questions));
@@ -101,7 +112,16 @@ async function plan(run: Run) {
   }
 }
 
+/** A document's first line of text, without its heading marks. */
+export const titleOf = (markdown: string) => markdown.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").trim().slice(0, 72);
+
 // ─── Questions ───────────────────────────────────────────────────────────────
+
+/** Nobody has read a PRD that Keel wrote, so that's always the first question. */
+const prdCheck = ({ state }: Run): Question => ({
+  question: `Keel wrote the PRD from your design: ${join(KEEL_DIR, state.slug, "prd.md")}. Is anything in it wrong or missing? You can also edit the file.`,
+  why: "Everything after this is built on it.",
+});
 
 const listed = (questions: Question[], answerFor: (i: number) => string) =>
   questions.map((q, i) => `${i + 1}. **${q.question}**\n   _Why:_ ${q.why}${answerFor(i) ? `\n   _Answer:_ ${answerFor(i)}` : ""}`).join("\n");

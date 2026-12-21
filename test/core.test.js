@@ -152,6 +152,7 @@ test("impact map: schema defaults and predicted files are normalised and unique"
 
 test("every prompt only uses variables Keel provides", () => {
   const provided = {
+    "understand-prd": ["mcp"], // it starts from the screens, which come ahead of every prompt
     "understand-questions": ["context", "mcp"],
     "understand-spec": ["context", "mcp"],
     map: ["context", "mcp"],

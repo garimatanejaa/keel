@@ -5,9 +5,9 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![node >= 22](https://img.shields.io/badge/node-%3E%3D22-brightgreen)
 
-**PRD in, reviewed pull request out.**
+**PRD or Figma design in, reviewed pull request out.**
 
-Keel is a CLI and Claude Code plugin that takes a product spec to a pull request, on Claude, GPT or Gemini. It asks what's unclear, maps which code changes, sizes and designs the work, and stops for your approval. Then a builder agent writes the code in a git worktree while a separate reviewer agent sends it back until it's right.
+Keel is a CLI and Claude Code plugin that takes a product spec, or a design, to a pull request, on Claude, GPT or Gemini. It asks what's unclear, maps which code changes, sizes and designs the work, and stops for your approval. Then a builder agent writes the code in a git worktree while a separate reviewer agent sends it back until it's right.
 
 ```mermaid
 flowchart LR
@@ -88,7 +88,7 @@ You need Node 22+, git, the [GitHub CLI](https://cli.github.com/) (`gh`) for `ke
 /plugin install keel@keel
 ```
 
-Then, in any repo: `/keel:plan docs/my-prd.md`, `/keel:approve`, `/keel:build`, `/keel:pr`, `/keel:status`. The plugin drives the same `keel` CLI (install it with npm first), runs the long steps in the background, asks you Keel's questions in the chat, and summarises the plan. It never approves, pushes or opens a PR without you.
+Then, in any repo: `/keel:plan docs/my-prd.md` (or a [Figma link](#start-from-a-design)), `/keel:approve`, `/keel:build`, `/keel:pr`, `/keel:status`. The plugin drives the same `keel` CLI (install it with npm first), runs the long steps in the background, asks you Keel's questions in the chat, and summarises the plan. It never approves, pushes or opens a PR without you.
 
 ## Use it
 
@@ -118,6 +118,25 @@ keel clean                    # remove the feature's worktree when you're done (
 - Out of review rounds? Fix the worktree by hand and run `keel build` again: it's checked and reviewed as it is. Or raise `budgets.maxReviewRounds` to give the builder another go.
 - Commands exit with 0 when they did what you asked, 2 when Keel stopped early (budget, out of rounds) and 1 on an error.
 - Everything Keel prints for a feature also goes to `.keel/<feature>/run.log`.
+
+### Start from a design
+
+No PRD? Give Keel the design, and it writes the PRD first:
+
+```bash
+keel plan "https://www.figma.com/design/…?node-id=1-2"   # a Figma link, in quotes
+keel plan login.png                                      # or an exported screenshot
+keel plan docs/login.md "https://www.figma.com/…"        # or your own PRD with its design
+```
+
+In Figma, right-click a screen, or a section with several, and choose **Copy link to selection**. Keel reads the screens and their layers (text, sizes, colours, styles, components), writes `prd.md`, and asks you to check it before anything is built on it. The PRD keeps what the design shows apart from what it doesn't, such as error states, and Keel asks you about those. The builder and the reviewer get the same pictures and layers.
+
+A Figma link needs a token, once: in Figma, **Settings > Security > Personal access tokens**, with read access to file content only. Then `export FIGMA_TOKEN=…`. Figma's tokens last 90 days at most. No Figma desktop app or connector is needed, and a screenshot needs no token.
+
+- Each link uses two of your Figma account's API reads. View and Collab seats [get up to 20 a month](https://developers.figma.com/docs/rest-api/rate-limits/).
+- Keel uses up to 8 screens per link, and says which ones it left out.
+- The design goes to your model provider, like your code does. The token doesn't, and the builder's commands never see it.
+- The reviewer compares the code with the design. It doesn't run the app, so look at the result yourself.
 
 ### Editing the plan
 
@@ -235,7 +254,7 @@ An MCP server's tools do whatever that server does: Keel's rules cover its own t
 
 | Stage | Tools | Output |
 |---|---|---|
-| Understand | read-only + MCPs | `questions.json`, `questions.md`, `spec.md` |
+| Understand | read-only + MCPs | `prd.md` (from a design), `questions.json`, `questions.md`, `spec.md` |
 | Map | read-only + MCPs | `impact-map.md`, `impact-map.json` |
 | Size | read-only + MCPs | `sizing.md` |
 | Design | read-only + MCPs | `design.md` |
@@ -303,6 +322,8 @@ src/plan.ts       questions → spec → map → size → design, and the gate
 src/build.ts      builder ⇄ reviewer loop in a worktree
 src/pr.ts         pushing the branch and opening the PR
 src/replay.ts     replay and scoring
+src/screens.ts    a feature's design: Figma links and images, and how stages see them
+src/figma.ts      reading Figma's API: pictures of screens, and their layers as text
 src/steps.ts      one step of either: budget, session, cost, JSON answers
 src/agent.ts      one stage = one AI SDK tool loop
 src/models.ts     providers, --model parsing, prices
