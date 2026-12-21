@@ -56,12 +56,15 @@ export const BUILTIN_PRICES: Record<string, Price> = {
   "google:gemini-3.1-flash-lite": { input: 0.25, output: 1.5, cacheRead: 0.025 },
 };
 
+/** A model Keel made itself, never a bare id for the AI SDK to look up. */
+type Model = Exclude<LanguageModel, string>;
+
 export interface ResolvedModel {
   /** Normalised "<provider>:<model id>". */
   id: string;
   provider: string;
   modelId: string;
-  model: LanguageModel;
+  model: Model;
 }
 
 /** Turn "anthropic:x", "anthropic/x", a bare "claude-…"/"gpt-…"/"gemini-…" or an alias into provider + id. */
@@ -86,8 +89,8 @@ export function parseModel(spec: string): { provider: string; modelId: string; i
 }
 
 /** Tests swap in a fake model here; nothing else does. */
-let testModel: ((id: string) => LanguageModel) | null = null;
-export function setModelForTests(fake: ((id: string) => LanguageModel) | null) {
+let testModel: ((id: string) => Model) | null = null;
+export function setModelForTests(fake: ((id: string) => Model) | null) {
   testModel = fake;
 }
 

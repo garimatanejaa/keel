@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isStepCount, ToolLoopAgent, type ModelMessage, type ToolSet } from "ai";
+import { APICallError, isStepCount, ToolLoopAgent, wrapLanguageModel, type ModelMessage, type ToolSet } from "ai";
 import { mcpServersFor, modelFor, type KeelConfig, type StageName } from "./config.js";
 import { log } from "./log.js";
 import { connectMcp } from "./mcp.js";
-import { cacheOptions, maxOutputTokens, priceFor, resolveModel } from "./models.js";
+import { cacheOptions, maxOutputTokens, priceFor, resolveModel, type ResolvedModel } from "./models.js";
 import type { ShellPolicy } from "./sandbox.js";
 import { localTools, type Access } from "./tools.js";
 import { add, fromTokens, ZERO, type Usage } from "./usage.js";
@@ -132,6 +132,35 @@ globalThis.AI_SDK_LOG_WARNINGS = ({ warnings, model }) => {
 
 const warnedNoPrice = new Set<string>();
 
+/** Rate limits are normal in a long run: wait them out instead of losing the stage. */
+const MAX_RETRIES = 5;
+
+/**
+ * The AI SDK waits and retries on its own, without a word. It calls the model once per attempt, so an
+ * error on its way out of there is a failed attempt: say so when another one follows.
+ */
+function noticeRetries(model: ResolvedModel["model"]) {
+  let attempt = 1;
+  return wrapLanguageModel({
+    model,
+    middleware: {
+      specificationVersion: "v4",
+      wrapGenerate: async ({ doGenerate }) => {
+        try {
+          const result = await doGenerate();
+          attempt = 1;
+          return result;
+        } catch (e) {
+          const again = APICallError.isInstance(e) && e.isRetryable && attempt <= MAX_RETRIES;
+          if (again) log.warn(`The model request failed (${e.message}), attempt ${attempt} of ${MAX_RETRIES + 1}; trying again.`);
+          attempt = again ? attempt + 1 : 1;
+          throw e;
+        }
+      },
+    },
+  });
+}
+
 async function runOnce(run: StageRun): Promise<StageResult> {
   const resolved = resolveModel(modelFor(run.config));
   const { root } = run.config;
@@ -167,11 +196,11 @@ async function runOnce(run: StageRun): Promise<StageResult> {
   const overBudget = () => run.maxCostUsd !== undefined && usage.costUsd >= run.maxCostUsd;
 
   const agent = new ToolLoopAgent({
-    model: resolved.model,
+    model: noticeRetries(resolved.model),
     instructions: run.system,
     tools,
     stopWhen: [isStepCount(maxTurns), overBudget],
-    maxRetries: 5, // rate limits are normal in a long run: wait them out instead of losing the stage
+    maxRetries: MAX_RETRIES,
     maxOutputTokens: maxOutputTokens(resolved.provider),
     providerOptions: cacheOptions(resolved.provider),
   });
