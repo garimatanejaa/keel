@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import type { UserContent } from "ai";
-import { parseFigmaLink, readFigma, type FigmaLink } from "./figma.js";
+import { MAX_IMAGE_BYTES, parseFigmaLink, readFigma, type Design, type FigmaLink } from "./figma.js";
 import { log } from "./log.js";
 import { featureDir, hasArtifact, readArtifact, slugify, writeArtifact, type FeatureState } from "./state.js";
 
@@ -12,16 +12,8 @@ import { featureDir, hasArtifact, readArtifact, slugify, writeArtifact, type Fea
  */
 
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
-const MAX_IMAGE_BYTES = 5_000_000; // the smallest limit of the three providers
 
 type Source = { kind: "prd"; path: string } | { kind: "image"; path: string } | { kind: "figma"; link: FigmaLink };
-
-export interface Design {
-  title: string;
-  screens: Array<{ name: string; ext: string; data: Buffer }>;
-  /** The layers of the screens that came from Figma. */
-  outline: string;
-}
 
 /** Sort out what the person gave `keel plan`, before anything is created or sent anywhere. */
 export function readSources(given: string[]): Source[] {
@@ -48,8 +40,7 @@ export async function loadDesign(sources: Source[]): Promise<Design | null> {
       parts.push({ title: name, screens: [{ name, ext, data: readFileSync(source.path) }], outline: "" });
     } else if (source.kind === "figma") {
       log.step("reading the design from Figma");
-      const { title, screens, outline } = await readFigma(source.link);
-      parts.push({ title, screens: screens.map(({ name, png }) => ({ name, ext: ".png", data: png })), outline });
+      parts.push(await readFigma(source.link));
     }
   }
   if (parts.length === 0) return null;

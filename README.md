@@ -133,10 +133,11 @@ In Figma, right-click a screen, or a section with several, and choose **Copy lin
 
 A Figma link needs a token, once: in Figma, **Settings > Security > Personal access tokens**, with read access to file content only. Then `export FIGMA_TOKEN=…`. Figma's tokens last 90 days at most. No Figma desktop app or connector is needed, and a screenshot needs no token.
 
-- Each link uses two of your Figma account's API reads. View and Collab seats [get up to 20 a month](https://developers.figma.com/docs/rest-api/rate-limits/).
+- Each link uses two of your Figma account's API reads (three for screens full of photos). View and Collab seats [get up to 20 a month](https://developers.figma.com/docs/rest-api/rate-limits/).
 - Keel uses up to 8 screens per link, and says which ones it left out.
 - The design goes to your model provider, like your code does. The token doesn't, and the builder's commands never see it.
 - The reviewer compares the code with the design. It doesn't run the app, so look at the result yourself.
+- This is new in 0.5. If a design doesn't come through well, please [open an issue](https://github.com/garimatanejaa/keel/issues).
 
 ### Editing the plan
 

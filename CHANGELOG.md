@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
-**Starts from a design too.** `keel plan "<Figma link>"` or `keel plan screenshot.png` writes the PRD from the design, asks you to check it, and goes on as usual. Every stage sees the screens, so the builder builds to them and the reviewer checks against them. A Figma link needs a read-only token in `FIGMA_TOKEN`; no desktop app or connector.
+**Starts from a design too.** `keel plan "<Figma link>"` or `keel plan screenshot.png` writes the PRD from the design, asks you to check it, and goes on as usual. Every stage sees the screens, so the builder builds to them and the reviewer checks against them. A Figma link needs a read-only token in `FIGMA_TOKEN`; no desktop app or connector. This is new, and tested so far against a stand-in for Figma's API: if a design doesn't come through well, please [open an issue](https://github.com/garimatanejaa/keel/issues).
 
 ## 0.4.0
 

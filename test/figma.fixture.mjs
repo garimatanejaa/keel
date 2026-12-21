@@ -27,7 +27,7 @@ const signup = { id: "1:20", name: "Sign up", type: "FRAME", ...box(390, 844, 10
 const section = { id: "2:1", name: "Accounts", type: "SECTION", ...box(2000, 1000), children: [signup, text("2:2", "Email login only. No Google button."), login] };
 const many = { id: "3:1", name: "Page 1", type: "CANVAS", children: Array.from({ length: 10 }, (_, i) => ({ ...signup, id: `3:${i + 2}`, name: `S${i + 1}`, ...box(390, 844, i * 500, 0) })) };
 const huge = { id: "4:1", name: "Table", type: "FRAME", ...box(1440, 9000), children: Array.from({ length: 1500 }, (_, i) => text(`4:${i + 2}`, `Row ${i}`)) };
-const NODES = Object.fromEntries([login, section, many, huge, { id: "5:1", name: "Empty", type: "SECTION", children: [] }].map((n) => [n.id, n]));
+const NODES = Object.fromEntries([login, section, many, huge, { id: "5:1", name: "Empty", type: "SECTION", children: [] }, { id: "6:1", name: "Photos", type: "FRAME", ...box(1440, 1024) }].map((n) => [n.id, n]));
 const NAMES = {
   components: { "9:1": { name: "State=Disabled", componentSetId: "9:0" } },
   componentSets: { "9:0": { name: "Button" } },
@@ -41,7 +41,7 @@ export async function startFigma({ refuse } = {}) {
     const url = new URL(req.url, "http://figma.test");
     requests.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), token: req.headers["x-figma-token"] });
     const json = (status, body, headers = {}) => res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
-    if (url.pathname.startsWith("/render/")) return res.writeHead(200, { "content-type": "image/png" }).end(PNG);
+    if (url.pathname.startsWith("/render/")) return res.writeHead(200, { "content-type": "image/png" }).end(url.pathname === "/render/6:1.png" ? Buffer.alloc(5_000_001) : PNG);
     const refusal = refuse?.(requests.length, url);
     if (refusal) return json(refusal.status, refusal.body ?? {}, refusal.headers);
     if (req.headers["x-figma-token"] !== TOKEN) return json(403, { status: 403, err: "Invalid token" });
@@ -49,7 +49,7 @@ export async function startFigma({ refuse } = {}) {
     if (key !== "KEY1") return json(404, { status: 404, err: "Not found" });
     const ids = url.searchParams.get("ids").split(",");
     if (kind === "files") return json(200, { name: "Shop app", nodes: Object.fromEntries(ids.map((id) => [id, NODES[id] ? { document: NODES[id], ...NAMES } : null])) });
-    return json(200, { err: null, images: Object.fromEntries(ids.map((id) => [id, id === "3:3" ? null : `${base}/render/${id}.png`])) });
+    return json(200, { err: null, images: Object.fromEntries(ids.map((id) => [id, id === "3:3" ? null : `${base}/render/${id}.${url.searchParams.get("format")}`])) });
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   server.unref(); // a failing test shouldn't hang on it
