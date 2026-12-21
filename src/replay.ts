@@ -1,12 +1,14 @@
 import { copyFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { KeelConfig } from "./config.js";
-import { changedFiles, ensureWorktree, git } from "./git.js";
+import { runBuild } from "./build.js";
+import { changedFiles, checkRepo, commitOf, ensureWorktree } from "./git.js";
 import { ImpactMap, normalize, predictedFiles } from "./impact.js";
 import { c, log, setLogFile } from "./log.js";
-import { runBuild, runPlan } from "./pipeline.js";
-import { cacheHitRate } from "./usage.js";
-import { createFeature, featureDir, loadState, readArtifact, saveState, slugify, writeArtifact } from "./state.js";
+import { runPlan } from "./plan.js";
+import { createFeature, featureDir, readArtifact, slugify, writeArtifact, type FeatureState } from "./state.js";
+import { advance, type Run } from "./steps.js";
+import { cacheHitRate, describe, pct, ZERO, type Usage } from "./usage.js";
 
 /**
  * Replay: give Keel the PRD of a feature you already shipped, freeze the code at the
@@ -51,12 +53,11 @@ function overlap(actual: string[], predicted: string[]): Overlap {
 /** Top-level folder as a stand-in for "service". Good enough for a monorepo or a single repo. */
 const area = (f: string) => (f.includes("/") ? f.split("/")[0] : ".");
 
-const pct = (n: number) => `${Math.round(n * 100)}%`;
-
 export async function runReplay(config: KeelConfig, root: string, opts: ReplayOptions) {
-  const slug = opts.name ?? `replay-${slugify(basename(opts.prd))}`;
-  const before = git(config.repo.path, ["rev-parse", opts.before]);
-  const baseWorktree = join(root, ".keel", "worktrees", `${slug}-base`);
+  const slug = slugify(opts.name ?? `replay-${basename(opts.prd)}`);
+  checkRepo(config.repo.path, opts.before);
+  checkRepo(config.repo.path, opts.after);
+  const before = commitOf(config.repo.path, opts.before);
 
   if (!opts.noMcp && Object.keys(config.mcpServers).length > 0) {
     log.warn(
@@ -65,59 +66,86 @@ export async function runReplay(config: KeelConfig, root: string, opts: ReplayOp
     );
   }
 
-  ensureWorktree(config.repo.path, baseWorktree, null, before);
+  const baseWorktree = join(root, ".keel", "worktrees", `${slug}-base`);
   const state = createFeature(root, slug, {
     repoPath: baseWorktree,
     baseRef: before,
     nonInteractive: true,
     noMcp: opts.noMcp,
     title: slug,
+    replay: { before, after: commitOf(config.repo.path, opts.after), build: opts.build },
   });
   copyFileSync(opts.prd, join(featureDir(root, slug), "prd.md"));
   setLogFile(join(featureDir(root, slug), "run.log"));
   log.stage("replay", `${opts.before} → ${opts.after}${opts.noMcp ? " · no MCP" : ""}`);
+  await continueReplay({ config, state, root });
+}
 
-  await runPlan(config, state, root);
-  if (state.phase !== "designed") {
-    log.warn("Planning didn't finish, so there's nothing to score yet. Fix the cause and run `keel resume`.");
+/** Plan (from wherever it stopped), score, and build if asked. `keel resume` lands here too. */
+export async function continueReplay(run: Run) {
+  const { config, state, root } = run;
+  if (!state.replay) throw new Error(`"${state.slug}" isn't a replay.`);
+  const { before, after, build } = state.replay;
+  ensureWorktree(config.repo.path, state.repoPath, null, before);
+
+  if (!["approved", "built"].includes(state.phase)) await runPlan(run);
+  if (!["designed", "approved", "built"].includes(state.phase)) {
+    log.warn(`Planning didn't finish, so there's nothing to score yet. Fix the cause and run \`keel resume ${state.slug}\`.`);
     return;
   }
 
-  const actual = changedFiles(config.repo.path, opts.before, opts.after);
-  const map = ImpactMap.parse(JSON.parse(readArtifact(root, slug, "impact-map.json")));
-  const predicted = predictedFiles(map);
-  const score: Record<string, unknown> = {
-    before: opts.before,
-    after: opts.after,
-    noMcp: opts.noMcp,
+  const actual = changedFiles(config.repo.path, before, after);
+  const predicted = predictedFiles(ImpactMap.parse(JSON.parse(readArtifact(root, state.slug, "impact-map.json"))));
+  const score: Score = {
+    before,
+    after,
+    noMcp: Boolean(state.noMcp),
     files: overlap(actual, predicted),
-    areas: overlap([...new Set(actual.map(area))], [...new Set(predicted.map(area))]),
+    areas: overlap(actual.map(area), predicted.map(area)),
+    costUsd: state.costUsd,
   };
+  save(run, score); // the plan's score stands, whatever happens to the build
 
-  if (opts.build) {
-    // Replays approve their own plan: there is no one to ask, and nothing is pushed.
-    state.phase = "approved";
-    state.approvedAt = new Date().toISOString();
-    saveState(root, state);
-    await runBuild(config, state, root);
-    const after = loadState(root, slug);
-    if (after.phase === "built" && after.worktree) {
-      const builtFiles = git(after.worktree, ["diff", "--name-only", `${before}..HEAD`]).split("\n").filter(Boolean);
-      score.buildFiles = overlap(actual, builtFiles);
-      score.reviewRounds = after.reviewRounds;
+  if (build) {
+    if (state.phase === "designed") {
+      // Replays approve their own plan: there is no one to ask, and nothing is pushed.
+      state.approvedAt = new Date().toISOString();
+      advance(run, "approved");
     }
+    if (state.phase !== "built") await runBuild(run);
+    if (state.phase === "built" && state.worktree) {
+      score.buildFiles = overlap(actual, changedFiles(state.worktree, before, "HEAD"));
+      score.reviewRounds = state.reviewRounds;
+    }
+    save(run, score);
   }
+  report(state, score);
+}
+
+interface Score {
+  before: string;
+  after: string;
+  noMcp: boolean;
+  files: Overlap;
+  areas: Overlap;
+  buildFiles?: Overlap;
+  reviewRounds?: number;
+  costUsd: number;
+  usage?: Usage & { cacheHitRate: number };
+}
+
+function save({ root, state }: Run, score: Score) {
   score.costUsd = state.costUsd;
   if (state.usage) score.usage = { ...state.usage, cacheHitRate: Number(cacheHitRate(state.usage).toFixed(3)) };
-  writeArtifact(root, slug, "score.json", JSON.stringify(score, null, 2));
+  writeArtifact(root, state.slug, "score.json", JSON.stringify(score, null, 2));
+}
 
-  const files = score.files as Overlap;
-  const areas = score.areas as Overlap;
-  log.ok(`Replay scored: ${c.bold(join(".keel", slug, "score.json"))}`);
-  console.log(`  impact recall     ${pct(files.recall)}  (${files.hit} of ${files.actual} changed files predicted)`);
-  console.log(`  impact precision  ${pct(files.precision)}  (${files.hit} of ${files.predicted} predicted files changed)`);
-  console.log(`  area recall       ${pct(areas.recall)}  (${areas.hit} of ${areas.actual} top-level folders)`);
-  if (score.buildFiles) console.log(`  build file recall ${pct((score.buildFiles as Overlap).recall)}  after ${state.reviewRounds} review round(s)`);
-  console.log(`  cost              $${state.costUsd.toFixed(2)}${state.usage ? `  (${Math.round(cacheHitRate(state.usage) * 100)}% of input from cache)` : ""}`);
-  if (files.missed.length) console.log(c.dim(`  missed: ${files.missed.slice(0, 8).join(", ")}${files.missed.length > 8 ? " …" : ""}`));
+function report(state: FeatureState, { files, areas, buildFiles }: Score) {
+  log.ok(`Replay scored: ${c.bold(join(".keel", state.slug, "score.json"))}`);
+  log.line(`  impact recall     ${pct(files.recall)}  (${files.hit} of ${files.actual} changed files predicted)`);
+  log.line(`  impact precision  ${pct(files.precision)}  (${files.hit} of ${files.predicted} predicted files changed)`);
+  log.line(`  area recall       ${pct(areas.recall)}  (${areas.hit} of ${areas.actual} top-level folders)`);
+  if (buildFiles) log.line(`  build file recall ${pct(buildFiles.recall)}  after ${state.reviewRounds} review round(s)`);
+  log.line(`  cost              ${describe(state.usage ?? ZERO)}`);
+  if (files.missed.length) log.line(c.dim(`  missed: ${files.missed.slice(0, 8).join(", ")}${files.missed.length > 8 ? " …" : ""}`));
 }

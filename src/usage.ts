@@ -1,9 +1,6 @@
 /**
- * Token and cost accounting for one stage or a whole feature.
- *
- * Keel adds up what every model call in a stage used, prices it per model (see models.ts and
- * "pricing" in keel.config.json), and keeps each session's running totals so a resumed or forked
- * session is never charged twice.
+ * Token and cost accounting for one stage or a whole feature. Keel adds up what every model request
+ * used and prices it per model (see models.ts and "pricing" in keel.config.json).
  */
 export interface Usage {
   costUsd: number;
@@ -23,10 +20,6 @@ const round = (k: keyof Usage, v: number) => (k === "costUsd" ? Number(v.toFixed
 
 export function add(a: Usage, b: Usage): Usage {
   return Object.fromEntries(KEYS.map((k) => [k, round(k, (a[k] ?? 0) + (b[k] ?? 0))])) as unknown as Usage;
-}
-
-export function sub(a: Usage, b: Usage): Usage {
-  return Object.fromEntries(KEYS.map((k) => [k, round(k, Math.max(0, (a[k] ?? 0) - (b[k] ?? 0)))])) as unknown as Usage;
 }
 
 /** Token counts as the AI SDK reports them for one model call or a whole run. */

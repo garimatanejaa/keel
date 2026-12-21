@@ -1,4 +1,5 @@
 import { appendFileSync } from "node:fs";
+import { stripVTControlCharacters } from "node:util";
 
 const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
 const paint = (code: number) => (s: string) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
@@ -21,12 +22,11 @@ export function setLogFile(path: string | null) {
   logFile = path;
 }
 
-const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 function out(line: string, stream: "out" | "err" = "out") {
   (stream === "err" ? console.error : console.log)(line);
   if (logFile) {
     try {
-      appendFileSync(logFile, `${new Date().toISOString().slice(11, 19)} ${strip(line).trimStart()}\n`);
+      appendFileSync(logFile, `${new Date().toISOString().slice(11, 19)} ${stripVTControlCharacters(line).trimStart()}\n`);
     } catch {
       logFile = null; // the feature folder went away; keep printing to the terminal
     }

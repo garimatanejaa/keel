@@ -97,12 +97,22 @@ function apiKey(provider: ProviderName): string {
   throw new Error(`No API key for ${provider}. Set ${names.join(" or ")} (or pick another provider with --model).`);
 }
 
+/**
+ * ANTHROPIC_BASE_URL is the gateway's root for Claude Code and Anthropic's own SDKs
+ * (https://gateway.example.com), but the AI SDK wants the version in it. Accept both.
+ */
+export function anthropicBaseUrl(url = process.env.ANTHROPIC_BASE_URL): string | undefined {
+  const base = url?.trim().replace(/\/+$/, "");
+  if (!base) return undefined;
+  return /\/v\d+$/.test(base) ? base : `${base}/v1`;
+}
+
 export function resolveModel(spec: string): ResolvedModel {
   const { provider, modelId, id } = parseModel(spec);
   if (testModel) return { id, provider, modelId, model: testModel(id) };
   switch (provider) {
     case "anthropic":
-      return { id, provider, modelId, model: createAnthropic({ apiKey: apiKey("anthropic") })(modelId) };
+      return { id, provider, modelId, model: createAnthropic({ apiKey: apiKey("anthropic"), baseURL: anthropicBaseUrl() })(modelId) };
     case "openai":
       return { id, provider, modelId, model: createOpenAI({ apiKey: apiKey("openai") })(modelId) };
     case "google":
@@ -120,6 +130,14 @@ export function resolveModel(spec: string): ResolvedModel {
 /** The price Keel uses for a model: keel.config.json's "pricing" first, then the built-in list. */
 export function priceFor(id: string, overrides: Record<string, Price> = {}): Price | undefined {
   return overrides[id] ?? BUILTIN_PRICES[id];
+}
+
+/**
+ * The most one answer may be. The AI SDK knows the limit of the Claude models it was released with and
+ * lowers this to fit; a newer one it would hold to 4,096 tokens, which cuts off any long file or design.
+ */
+export function maxOutputTokens(provider: string) {
+  return provider === "anthropic" ? 64_000 : undefined;
 }
 
 /**

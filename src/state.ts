@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Usage } from "./usage.js";
 
@@ -10,7 +10,8 @@ import type { Usage } from "./usage.js";
 
 export type Phase =
   | "new"
-  | "questions" // waiting for `keel answer` (questions asked without a terminal, e.g. from the plugin)
+  | "questions" // asked, waiting for answers (typed in the terminal, or `keel answer`)
+  | "answered"
   | "understood"
   | "mapped"
   | "sized"
@@ -34,6 +35,8 @@ export interface FeatureState {
   repoPath: string;
   /** The ref the feature branch starts from (config baseBranch, or a commit for replays). */
   baseRef: string;
+  /** The commit the feature branch really started from. The base branch can move on while Keel builds. */
+  baseSha?: string;
   title?: string;
   /** The PRD's path inside the repo, if it lives there. Agents may never edit it. */
   prdSource?: string;
@@ -43,8 +46,16 @@ export interface FeatureState {
   editedPlanFiles?: string[];
   /** Keel session per step ("questions", "spec", "map", "size", "design", "build"), for reuse. Kept in .keel/sessions/. */
   sessions?: Record<string, string>;
-  /** Running totals Keel has counted per session id, the baseline when that session is resumed. */
-  sessionTotals?: Record<string, Usage>;
+  /** The step that was cut short (budget, turns, a crash), so the next run carries on in its session. */
+  interrupted?: string;
+  /** The worktree is set up and its checks passed before any change. */
+  prepared?: boolean;
+  /** The last round the builder finished. Ahead of reviewRounds when the review is still to do. */
+  builtRound?: number;
+  /** git's hash of the worktree the last review saw, to notice whether anything changed since. */
+  reviewedTree?: string;
+  /** Set on replays: the shipped change to score the plan against. */
+  replay?: { before: string; after: string; build: boolean };
   /** Cost and tokens for the whole feature, and per run. */
   usage?: Usage;
   runs?: Array<{ step: string; at: string; model?: string; turns: number; resumed: boolean; sessionId?: string } & Usage>;
@@ -53,20 +64,22 @@ export interface FeatureState {
 }
 
 export const KEEL_DIR = ".keel";
+/** Folders in .keel/ that aren't features. */
+const RESERVED = new Set(["sessions", "worktrees", "prompts"]);
 
 export function featureDir(root: string, slug: string) {
   return join(root, KEEL_DIR, slug);
 }
 
+/** A name that's safe as a folder and as a git branch. */
 export function slugify(text: string) {
-  return (
-    text
-      .toLowerCase()
-      .replace(/\.md$/, "")
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 48) || "feature"
-  );
+  const slug = text
+    .toLowerCase()
+    .replace(/\.(md|markdown|txt)$/, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, 48)
+    .replace(/^-+|-+$/g, "");
+  return RESERVED.has(slug) ? `${slug}-feature` : slug || "feature";
 }
 
 export function createFeature(
@@ -85,9 +98,9 @@ export function createFeature(
   return state;
 }
 
-export function loadState(root: string, slug: string): FeatureState {
-  const file = join(featureDir(root, slug), "state.json");
-  if (!existsSync(file)) throw new Error(`No feature "${slug}" in ${KEEL_DIR}/.`);
+export function loadState(root: string, name: string): FeatureState {
+  const file = join(featureDir(root, slugify(name)), "state.json");
+  if (!existsSync(file)) throw new Error(`No feature "${name}" in ${KEEL_DIR}/. \`keel status\` lists them.`);
   return JSON.parse(readFileSync(file, "utf8"));
 }
 
@@ -96,13 +109,21 @@ export function saveState(root: string, state: FeatureState) {
   writeFileSync(join(featureDir(root, state.slug), "state.json"), JSON.stringify(state, null, 2) + "\n");
 }
 
+/** Every feature, the most recently touched first. */
+export function listFeatures(root: string): FeatureState[] {
+  const base = join(root, KEEL_DIR);
+  if (!existsSync(base)) return [];
+  return readdirSync(base)
+    .filter((d) => existsSync(join(base, d, "state.json")))
+    .map((d) => JSON.parse(readFileSync(join(base, d, "state.json"), "utf8")) as FeatureState)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 /** The most recently touched feature, so `keel resume` works without a name. */
 export function latestFeature(root: string): string {
-  const base = join(root, KEEL_DIR);
-  if (!existsSync(base)) throw new Error("No features yet. Start one with `keel plan <prd.md>`.");
-  const slugs = readdirSync(base).filter((d) => existsSync(join(base, d, "state.json")));
-  if (slugs.length === 0) throw new Error("No features yet. Start one with `keel plan <prd.md>`.");
-  return slugs.sort((a, b) => statSync(join(base, b, "state.json")).mtimeMs - statSync(join(base, a, "state.json")).mtimeMs)[0];
+  const [latest] = listFeatures(root);
+  if (!latest) throw new Error("No features yet. Start one with `keel plan <prd.md>`.");
+  return latest.slug;
 }
 
 export function readArtifact(root: string, slug: string, name: string): string {

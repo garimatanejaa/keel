@@ -1,35 +1,23 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_FILE } from "./config.js";
+import { detectCommands } from "./detect.js";
 import { DEFAULT_MODEL } from "./models.js";
-import { git, isGitRepo } from "./git.js";
+import { currentBranch, git, isGitRepo } from "./git.js";
 import { log } from "./log.js";
 
 /** `keel init`: write a starter config and conventions file. Never overwrites. */
 export function init(root: string) {
   if (!isGitRepo(root)) log.warn("This folder isn't a git repo. Set repo.path in keel.config.json to the repo Keel should work on.");
 
-  let testCommand: string | undefined;
-  let lintCommand: string | undefined;
-  const pkg = join(root, "package.json");
-  if (existsSync(pkg)) {
-    const scripts = JSON.parse(readFileSync(pkg, "utf8")).scripts ?? {};
-    if (scripts.test) testCommand = "npm test";
-    if (scripts.lint) lintCommand = "npm run lint";
-  }
-
-  let baseBranch = "main";
-  try {
-    baseBranch = git(root, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).replace(/^origin\//, "");
-  } catch {
-    /* no remote HEAD: keep main */
-  }
+  const commands = detectCommands(root);
+  if (!commands.testCommand) log.warn("Found no test command. Set repo.testCommand in keel.config.json: without one, nothing but the reviewer checks a build.");
 
   const config = {
     $comment:
       "Add MCP servers in the same shape as Claude Code's .mcp.json, e.g. \"code\": { \"command\": \"npx\", \"args\": [\"-y\", \"<your-mcp>\"], \"keel\": { \"useFor\": [\"code search\"] } }. With none, Keel uses Read/Grep/Glob. model is \"<provider>:<model>\": anthropic (ANTHROPIC_API_KEY), openai (OPENAI_API_KEY) or google (GOOGLE_GENERATIVE_AI_API_KEY).",
     model: DEFAULT_MODEL,
-    repo: { path: ".", baseBranch, ...(testCommand && { testCommand }), ...(lintCommand && { lintCommand }) },
+    repo: { path: ".", baseBranch: defaultBranch(root), ...commands },
     mcpServers: {},
     conventions: "conventions.md",
     budgets: { maxTurnsPerStage: 40, maxBuildTurns: 120, maxReviewRounds: 3, maxCostUsd: 15 },
@@ -61,7 +49,25 @@ The reviewer checks every diff against this file. Keep rules short and checkable
     appendFileSync(gitignore, `${current && !current.endsWith("\n") ? "\n" : ""}.keel/\n`);
     log.ok("Added .keel/ to .gitignore");
   }
-  log.ok("Ready. Edit keel.config.json (your MCPs, test and lint commands), then run `keel plan <prd.md>`.");
+  log.ok("Ready. Check keel.config.json (setup, test and lint commands, your MCPs), then run `keel plan <prd.md>`.");
+}
+
+/** The remote's default branch, else main or master if there is one, else whatever is checked out. */
+function defaultBranch(root: string): string {
+  try {
+    return git(root, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).replace(/^origin\//, "");
+  } catch {
+    /* no remote, or it was never fetched */
+  }
+  for (const name of ["main", "master"]) {
+    try {
+      git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${name}`]);
+      return name;
+    } catch {
+      /* not this one */
+    }
+  }
+  return currentBranch(root) ?? "main";
 }
 
 function write(file: string, content: string) {

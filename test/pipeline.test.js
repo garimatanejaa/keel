@@ -1,122 +1,18 @@
-// The planning and build pipelines end to end with a fake model: stage order, session reuse, cost
-// accounting, and real tool calls going through Keel's own tools.
+// Planning end to end with a fake model: stage order, session reuse, cost accounting, budgets,
+// interruptions and the plan gate.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runStage } from "../dist/agent.js";
-import { setModelForTests } from "../dist/models.js";
-import { runPlan } from "../dist/pipeline.js";
-import { createFeature, featureDir, loadState } from "../dist/state.js";
-
-process.env.NO_COLOR = "1";
-
-const MAP = {
-  summary: "s",
-  services: [{ name: "src", changes: [{ file: "src/a.js", kind: "modify", reason: "r" }] }],
-};
-
-// USD per million tokens, picked so the sums are easy to check by hand.
-const PRICE = { input: 100, output: 1000, cacheRead: 10, cacheWrite: 125 };
-// A fresh request reads 500 new tokens; one that continues a session reads 50 and gets 900 from the cache.
-const FRESH = (500 * 100 + 20 * 1000 + 100 * 125) / 1e6; // 0.0825
-const CACHED = (50 * 100 + 20 * 1000 + 900 * 10 + 100 * 125) / 1e6; // 0.0465
-const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg ?? ""} ${a} ≈ ${b}`);
-
-const textOf = (message) =>
-  typeof message.content === "string" ? message.content : message.content.filter((p) => p.type === "text").map((p) => p.text).join("");
-
-/**
- * A fake language model in the AI SDK's own provider format. `respond` sees one request and returns
- * the answer text, or { tools: [{ name, input }] } to call tools. Every request is recorded.
- */
-function fakeModel(respond) {
-  const calls = [];
-  let ids = 0;
-  const make = (id) => ({
-    specificationVersion: "v4",
-    provider: "test",
-    modelId: id.split(":")[1],
-    supportedUrls: {},
-    async doGenerate(options) {
-      const messages = options.prompt;
-      const users = messages.filter((m) => m.role === "user");
-      const call = {
-        model: id,
-        system: messages.filter((m) => m.role === "system").map(textOf).join("\n"),
-        prompt: textOf(users[users.length - 1]),
-        firstPrompt: textOf(users[0]),
-        userTurns: users.length,
-        afterTool: messages[messages.length - 1].role === "tool",
-        toolResults: messages.filter((m) => m.role === "tool").flatMap((m) => m.content),
-        tools: (options.tools ?? []).map((t) => t.name),
-      };
-      calls.push(call);
-      const answer = respond(call);
-      const resumed = call.userTurns > 1;
-      const content =
-        typeof answer === "string"
-          ? [{ type: "text", text: answer }]
-          : answer.tools.map((t) => ({ type: "tool-call", toolCallId: `call_${++ids}`, toolName: t.name, input: JSON.stringify(t.input) }));
-      return {
-        content,
-        finishReason: { unified: typeof answer === "string" ? "stop" : "tool-calls", raw: undefined },
-        usage: {
-          inputTokens: { total: resumed ? 1050 : 600, noCache: resumed ? 50 : 500, cacheRead: resumed ? 900 : 0, cacheWrite: 100 },
-          outputTokens: { total: 20, text: 20, reasoning: 0 },
-        },
-        warnings: [],
-      };
-    },
-  });
-  return { make, calls };
-}
-
-/** Answers each planning stage with what Keel expects from it. */
-function planner({ failOnHistory = false } = {}) {
-  return fakeModel((call) => {
-    if (failOnHistory && call.userTurns > 1) throw new Error("the provider refused the conversation");
-    const p = call.prompt;
-    if (p.includes("Stage: Understand (questions)")) return '```json\n{ "questions": [] }\n```';
-    if (p.includes("Stage: Map")) return "## Impact\nsrc/a.js\n\n```json\n" + JSON.stringify(MAP) + "\n```";
-    if (p.includes("Stage: Design"))
-      return (
-        "# Design\nok\n\n```json\n" +
-        JSON.stringify({ files: [{ file: "src/a.js", kind: "modify", reason: "r" }, { file: "src/shared.js", kind: "modify", reason: "generalise a helper" }] }) +
-        "\n```"
-      );
-    return "# Output\nok";
-  });
-}
-
-function setup(reuseSessions = true) {
-  const root = mkdtempSync(join(tmpdir(), "keel-pipe-"));
-  const config = {
-    root, conventions: "conventions.md", mcpServers: {}, cache: { reuseSessions },
-    model: "test:fake", pricing: { "test:fake": PRICE, "test:other": PRICE },
-    repo: { path: root, baseBranch: "main" },
-    build: { sandbox: "auto", network: true, passEnv: [] },
-    budgets: { maxTurnsPerStage: 40, maxBuildTurns: 120, maxReviewRounds: 3, maxCostUsd: 15 },
-  };
-  const state = createFeature(root, "demo", { repoPath: root, baseRef: "main", nonInteractive: true });
-  writeFileSync(join(featureDir(root, "demo"), "prd.md"), "# Demo\nDo a thing.\n");
-  return { root, config, state };
-}
-
-async function withModel(fake, fn) {
-  setModelForTests(fake.make);
-  try {
-    return await fn();
-  } finally {
-    setModelForTests(null);
-  }
-}
+import { answerQuestions, approvePlan, runPlan } from "../dist/plan.js";
+import { featureDir, loadState } from "../dist/state.js";
+import { answerJson, CACHED, fakeModel, FRESH, MAP, near, planner, setup, withModel } from "./support.js";
 
 test("planning chains sessions: each stage continues the conversation of the stage before it", async () => {
-  const { root, config, state } = setup();
+  const { root, run } = setup();
   const fake = planner();
-  await withModel(fake, () => runPlan(config, state, root));
+  await withModel(fake, () => runPlan(run));
   const saved = loadState(root, "demo");
   assert.equal(saved.phase, "designed");
   const { calls } = fake;
@@ -138,8 +34,8 @@ test("planning chains sessions: each stage continues the conversation of the sta
 });
 
 test("cost: every request is priced from its tokens, and continued sessions are charged only what they added", async () => {
-  const { root, config, state } = setup();
-  await withModel(planner(), () => runPlan(config, state, root));
+  const { root, run } = setup();
+  await withModel(planner(), () => runPlan(run));
   const saved = loadState(root, "demo");
   near(saved.costUsd, FRESH + 4 * CACHED, "1 fresh stage + 4 continued");
   assert.deepEqual({ ...saved.usage, costUsd: 0 }, { costUsd: 0, input: 700, output: 100, cacheRead: 3600, cacheWrite: 500 });
@@ -149,17 +45,17 @@ test("cost: every request is priced from its tokens, and continued sessions are 
 });
 
 test("reuseSessions: false gives every stage a fresh session", async () => {
-  const { root, config, state } = setup(false);
+  const { root, run } = setup({ reuseSessions: false });
   const fake = planner();
-  await withModel(fake, () => runPlan(config, state, root));
+  await withModel(fake, () => runPlan(run));
   assert.ok(fake.calls.every((c) => c.userTurns === 1));
   near(loadState(root, "demo").costUsd, 5 * FRESH);
 });
 
 test("a session that can't be continued falls back to a fresh one", async () => {
-  const { root, config, state } = setup();
+  const { root, run } = setup();
   const fake = planner({ failOnHistory: true });
-  await withModel(fake, () => runPlan(config, state, root));
+  await withModel(fake, () => runPlan(run));
   const saved = loadState(root, "demo");
   assert.equal(saved.phase, "designed");
   // 1 fresh + 4 × (refused, fresh retry)
@@ -191,63 +87,109 @@ test("budgets: a stage stops after maxTurns model requests", async () => {
   );
   assert.equal(fake.calls.length, 3);
   assert.equal(result.ok, false);
-  assert.equal(result.error, "error_max_turns");
+  assert.equal(result.stopped, "turns");
 });
 
-test("build: real tool calls edit the worktree; round 2 continues the builder's session; the reviewer is always fresh", async () => {
-  const { execFileSync } = await import("node:child_process");
-  const { runBuild } = await import("../dist/pipeline.js");
-  const { root, config, state } = setup();
-  const g = (...a) => execFileSync("git", a, { cwd: root, stdio: "pipe" });
-  g("init", "-q", "-b", "main");
-  g("config", "user.email", "t@example.com");
-  g("config", "user.name", "t");
-  writeFileSync(join(root, ".gitignore"), ".keel/\n");
-  writeFileSync(join(root, "a.js"), "export const a = 1;\n");
-  g("add", "-A");
-  g("commit", "-qm", "init");
-  for (const f of ["spec.md", "impact-map.md", "design.md"]) writeFileSync(join(featureDir(root, "demo"), f), `# ${f}\n`);
-  Object.assign(state, { phase: "approved" });
-
-  let builds = 0;
-  let reviews = 0;
-  const fake = fakeModel((call) => {
-    if (call.prompt.includes("Stage: Review")) {
-      reviews++;
-      const verdict = reviews === 1 ? "changes" : "pass";
-      return "```json\n" + JSON.stringify({ verdict, summary: verdict, issues: reviews === 1 ? [{ file: "a.js", severity: "major", comment: "fix" }] : [] }) + "\n```";
-    }
-    if (call.afterTool) return "done";
-    builds++;
-    // The builder writes through Keel's Write tool, and tries a push that the guard blocks.
-    return {
-      tools: [
-        { name: "Write", input: { file_path: "a.js", content: `export const a = ${100 + builds};\n` } },
-        { name: "Bash", input: { command: "git push origin HEAD" } },
-      ],
-    };
+test("budgets: a stage stops at the request that spends the money, and the next run carries on in its session", async () => {
+  // Each request costs 0.0825 fresh, then 0.0465; the third tool call passes 0.15.
+  const { root, config, run } = setup({ budgets: { maxCostUsd: 0.15 } });
+  let looking = true;
+  const fake = fakeModel(() => (looking ? { tools: [{ name: "Glob", input: { pattern: "*.md" } }] } : answerJson({ questions: [] })));
+  await withModel(fake, async () => {
+    await runPlan(run);
+    assert.equal(process.exitCode, 2, "stopping early isn't success");
   });
-  await withModel(fake, () => runBuild(config, state, root));
+  assert.equal(fake.calls.length, 2);
+  let saved = loadState(root, "demo");
+  assert.equal(saved.phase, "new");
+  near(saved.costUsd, 2 * FRESH, "a stage that didn't finish still counts");
+  assert.equal(saved.interrupted, "questions");
+
+  // Still over budget: nothing is sent.
+  await withModel(fake, () => runPlan({ config, state: saved, root }));
+  assert.equal(fake.calls.length, 2);
+
+  looking = false;
+  config.budgets.maxCostUsd = 15;
+  await withModel(planner({ onCarryOn: () => answerJson({ questions: [] }) }), async () => {
+    await runPlan({ config, state: saved, root });
+  });
+  saved = loadState(root, "demo");
+  assert.equal(saved.phase, "designed");
+  assert.equal(saved.interrupted, undefined);
+  assert.equal(saved.runs[1].resumed, true, "it went on in the session it had");
+});
+
+test("budgets: the stage that reaches the limit keeps its answer, so finishing the plan never costs it twice", async () => {
+  const { root, run } = setup({ budgets: { maxCostUsd: FRESH + 4 * CACHED - 0.001 } });
+  await withModel(planner(), () => runPlan(run));
+  assert.equal(loadState(root, "demo").phase, "designed");
+  assert.ok(existsSync(join(featureDir(root, "demo"), "design.md")));
+});
+
+test("bad JSON: the agent is told what's wrong and asked again in the same session", async () => {
+  const { root, run } = setup();
+  let maps = 0;
+  const good = planner();
+  const fake = fakeModel((call) => {
+    if (call.prompt.includes("Keel couldn't use the JSON")) {
+      assert.match(call.prompt, /services\.0\.changes\.0\.kind/);
+      assert.equal(call.tools.length, 3);
+      return answerJson(MAP);
+    }
+    if (call.prompt.includes("Stage: Map")) {
+      maps++;
+      return `## Impact\nThe prose.\n\n${answerJson({ ...MAP, services: [{ name: "src", changes: [{ file: "a", kind: "rewrite", reason: "r" }] }] })}`;
+    }
+    return good.respond(call);
+  });
+  await withModel(fake, () => runPlan(run));
+  assert.equal(maps, 1);
+  assert.equal(loadState(root, "demo").phase, "designed");
+  assert.match(readFileSync(join(featureDir(root, "demo"), "impact-map.md"), "utf8"), /The prose\./, "the first answer's text is kept");
+});
+
+test("questions: handed back without a terminal; the answers are saved before anything else is paid for", async () => {
+  const { root, config, state, run } = setup();
+  state.nonInteractive = false;
+  let down = false;
+  const good = planner({ questions: [{ question: "Which colour?", why: "It shows" }] });
+  const fake = fakeModel((call) => {
+    if (down) throw new Error("connection lost");
+    return good.respond(call);
+  });
+  await withModel(fake, async () => {
+    await runPlan(run);
+    assert.equal(loadState(root, "demo").phase, "questions");
+    assert.equal(fake.calls.length, 1);
+    down = true;
+    await assert.rejects(answerQuestions(run, "1. Teal"), /spec step didn't finish: .*connection lost.*keel resume demo/);
+    down = false;
+    const saved = loadState(root, "demo");
+    assert.equal(saved.phase, "answered");
+    await runPlan({ config, state: saved, root });
+  });
+  assert.equal(loadState(root, "demo").phase, "designed");
+  assert.match(fake.calls.at(-1).firstPrompt + fake.calls.at(-1).prompt, /<prd>/);
+  assert.match(readFileSync(join(featureDir(root, "demo"), "questions.md"), "utf8"), /Which colour[\s\S]*1\. Teal/);
+  await assert.rejects(answerQuestions({ config, state: loadState(root, "demo"), root }, "again"), /isn't waiting for answers/);
+});
+
+test("the gate: opens only on a finished plan, and notices which files the person edited", async () => {
+  const { root, state, run } = setup();
+  assert.throws(() => approvePlan(root, state), /Nothing to approve/);
+  await withModel(planner(), () => runPlan(run));
+  const file = join(featureDir(root, "demo"), "design.md");
+  writeFileSync(file, readFileSync(file, "utf8") + "Use a Map.\n");
+  approvePlan(root, loadState(root, "demo"));
   const saved = loadState(root, "demo");
-  assert.equal(saved.phase, "built");
-  const buildCalls = fake.calls.filter((c) => c.prompt.includes("Stage: Build"));
-  const reviewCalls = fake.calls.filter((c) => c.prompt.includes("Stage: Review"));
-  assert.equal(buildCalls.length, 4, "2 rounds × (tool calls, then the answer)");
-  assert.deepEqual(buildCalls[0].tools.sort(), ["Bash", "Edit", "Glob", "Grep", "Read", "Write"]);
-  assert.equal(buildCalls[0].userTurns, 1);
-  assert.equal(buildCalls[2].userTurns, 2, "round 2 continues round 1's conversation");
-  assert.ok(buildCalls[2].prompt.startsWith("## Stage: Build, round 2"), "round 2 gets the short follow-up prompt");
-  assert.ok(buildCalls[2].prompt.includes("fix"), "with the review issues");
-  assert.ok(reviewCalls.every((c) => c.userTurns === 1), "the reviewer never sees the builder's session");
-  assert.match(JSON.stringify(buildCalls[1].toolResults), /Blocked by Keel/, "the push was blocked");
-  const head = execFileSync("git", ["show", `${saved.branch ?? "keel/demo"}:a.js`], { cwd: root, encoding: "utf8" });
-  assert.equal(head, "export const a = 102;\n", "the builder's second edit is what Keel committed");
-  near(saved.costUsd, 2 * FRESH + 2 * CACHED + 2 * FRESH, "round 1 (2 fresh), round 2 (2 cached), 2 fresh reviews");
+  assert.equal(saved.phase, "approved");
+  assert.deepEqual(saved.editedPlanFiles, ["design.md"]);
 });
 
 test("design: files it adds land in impact-map.json and .md, and don't count as the person's edits", async () => {
-  const { root, config, state } = setup();
-  await withModel(planner(), () => runPlan(config, state, root));
+  const { root, run } = setup();
+  await withModel(planner(), () => runPlan(run));
   const dir = featureDir(root, "demo");
   const map = JSON.parse(readFileSync(join(dir, "impact-map.json"), "utf8"));
   const files = map.services.flatMap((s) => s.changes.map((c) => c.file));
@@ -255,7 +197,6 @@ test("design: files it adds land in impact-map.json and .md, and don't count as 
   assert.match(readFileSync(join(dir, "impact-map.md"), "utf8"), /## Added by design[\s\S]*src\/shared\.js/);
   const design = readFileSync(join(dir, "design.md"), "utf8");
   assert.ok(!design.includes("```json"), "the file list is kept out of design.md");
-  const { approvePlan } = await import("../dist/pipeline.js");
   approvePlan(root, loadState(root, "demo"));
   assert.deepEqual(loadState(root, "demo").editedPlanFiles, [], "Keel's own merge isn't mistaken for a person's edit");
 });
