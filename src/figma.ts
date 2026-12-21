@@ -4,7 +4,7 @@ import { log } from "./log.js";
 /**
  * Reading a design from Figma's REST API with the person's own token: which screens a link points at,
  * a picture of each, and an outline of their layers (text, sizes, colours, components). Two read-only
- * requests per link, because a View seat gets only 20 a month.
+ * requests per link (three if the pictures are too big as PNG), because a View seat gets only 20 a month.
  */
 
 export interface FigmaLink {
@@ -12,10 +12,17 @@ export interface FigmaLink {
   node: string;
 }
 
-export interface FigmaDesign {
+export interface Picture {
+  name: string;
+  ext: string;
+  data: Buffer;
+}
+
+export interface Design {
   /** What the link points at: the screen's, section's or page's name. */
   title: string;
-  screens: Array<{ name: string; png: Buffer }>;
+  screens: Picture[];
+  /** The screens' layers as text. Empty when they came as pictures only. */
   outline: string;
 }
 
@@ -64,6 +71,9 @@ const MAX_SCREENS = 8;
 const MAX_OUTLINE = 40_000;
 /** Longest side of a rendered screen, in pixels. Models scale down anything much bigger. */
 const MAX_PIXELS = 2000;
+/** Per picture, and for all of them: under what every provider takes in one request. */
+export const MAX_IMAGE_BYTES = 5_000_000;
+const MAX_TOTAL_BYTES = 12_000_000;
 /** Wait out a rate limit up to this long. Beyond it (a monthly limit), say so instead. */
 const MAX_WAIT_S = 60;
 
@@ -83,7 +93,7 @@ export function parseFigmaLink(text: string): FigmaLink | null {
   return { file: path[2] ?? path[1], node: node.replaceAll("-", ":") };
 }
 
-export async function readFigma(link: FigmaLink): Promise<FigmaDesign> {
+export async function readFigma(link: FigmaLink): Promise<Design> {
   const token = process.env.FIGMA_TOKEN?.trim();
   if (!token) throw new Error(`Keel needs a Figma token to read that link. ${TOKEN_HELP}`);
 
@@ -100,14 +110,21 @@ export async function readFigma(link: FigmaLink): Promise<FigmaDesign> {
 
   const longest = Math.max(1, ...screens.map((s) => Math.max(s.absoluteBoundingBox?.width ?? 0, s.absoluteBoundingBox?.height ?? 0)));
   const scale = Math.max(0.1, Math.min(2, MAX_PIXELS / longest)).toFixed(2);
-  const { images } = await get<{ images: Record<string, string | null> }>(`/v1/images/${link.file}?ids=${screens.map((s) => encodeURIComponent(s.id)).join(",")}&format=png&scale=${scale}`, token);
-
-  const drawn: FigmaDesign["screens"] = [];
-  for (const { id, name } of screens) {
-    const url = images[id];
-    if (url) drawn.push({ name, png: await download(url) });
-    else log.warn(`Figma couldn't draw "${name}". Keel goes on with its layers only.`);
-  }
+  let missing: Node[] = [];
+  const draw = async (format: "png" | "jpg") => {
+    const { images } = await get<{ images: Record<string, string | null> }>(`/v1/images/${link.file}?ids=${screens.map((s) => encodeURIComponent(s.id)).join(",")}&format=${format}&scale=${scale}`, token);
+    const pictures: Picture[] = [];
+    missing = screens.filter((s) => !images[s.id]);
+    for (const { id, name } of screens) {
+      const url = images[id];
+      if (url) pictures.push({ name, ext: `.${format}`, data: await download(url) });
+    }
+    return pictures;
+  };
+  let drawn = await draw("png");
+  // PNG keeps text sharp, but a screen full of photos can be too big for a model as one.
+  if (drawn.some((p) => p.data.length > MAX_IMAGE_BYTES) || drawn.reduce((sum, p) => sum + p.data.length, 0) > MAX_TOTAL_BYTES) drawn = await draw("jpg");
+  if (missing.length && drawn.length) log.warn(`Figma couldn't draw ${missing.map((s) => `"${s.name}"`).join(", ")}. Keel goes on with the layers only.`);
   if (drawn.length === 0) throw new Error("Figma couldn't draw any of those screens. Check that they aren't empty or hidden.");
 
   const unnamed = /^(frame|group|section|page)\s*\d*$/i.test(found.document.name);
@@ -162,7 +179,7 @@ function problem(res: Response, body: string): string {
     const hours = Math.ceil((Number(res.headers.get("retry-after")) || 0) / 3600);
     return `Figma's limit for your account is used up${hours ? `; it opens again in about ${hours > 48 ? `${Math.ceil(hours / 24)} days` : `${hours} hour(s)`}` : ""}.${viewer ? " View and Collab seats get only a few reads a month." : ""} You can export the screen as a PNG and give Keel that file instead.`;
   }
-  if (res.status === 403) return `Figma refused the token: it's wrong, expired, or can't read file content.${detail} ${TOKEN_HELP}`;
+  if (res.status === 403) return `Figma refused. The token is wrong, expired or can't read file content, or the file's owner doesn't let you copy from it.${detail} ${TOKEN_HELP}`;
   if (res.status === 404) return `Figma can't find that file, or your account can't open it.${detail}`;
   return `Figma answered ${res.status}.${detail} Try again, or export the screen as a PNG and give Keel that file.`;
 }

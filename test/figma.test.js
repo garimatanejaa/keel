@@ -47,7 +47,7 @@ test("links: the file and node, from every kind of design link; anything else is
 test("a screen: its picture, and its layers with text, sizes, colours, styles and components", async () => {
   const { design, requests } = await withFigma(async (figma) => ({ design: await readFigma(link("1:2")), requests: figma.requests }));
   assert.equal(design.title, "Login");
-  assert.deepEqual(design.screens, [{ name: "Login", png: PNG }]);
+  assert.deepEqual(design.screens, [{ name: "Login", ext: ".png", data: PNG }]);
   assert.equal(
     design.outline,
     `### Login
@@ -84,6 +84,14 @@ test("too much for one feature: says what it left out, and scales big screens do
   });
 });
 
+test("pictures too big for a model as PNG come as JPEG instead", async () => {
+  await withFigma(async (figma) => {
+    const design = await readFigma(link("6:1"));
+    assert.deepEqual(design.screens, [{ name: "Photos", ext: ".jpg", data: PNG }]);
+    assert.deepEqual(figma.requests.filter((r) => r.path.startsWith("/v1/images")).map((r) => r.query.format), ["png", "jpg"]);
+  });
+});
+
 test("refusals say what to do next, and never show the token", async () => {
   const failure = (node, options, env = {}) =>
     withFigma(async () => {
@@ -93,7 +101,7 @@ test("refusals say what to do next, and never show the token", async () => {
       return error;
     }, options);
   assert.match(await failure("1:2", {}, { FIGMA_TOKEN: "" }), /needs a Figma token.*Settings > Security.*export FIGMA_TOKEN/);
-  assert.match(await failure("1:2", {}, { FIGMA_TOKEN: "figd_wrong" }), /refused the token.*"Invalid token"/);
+  assert.match(await failure("1:2", {}, { FIGMA_TOKEN: "figd_wrong" }), /refused\. The token is wrong.*"Invalid token"/);
   assert.match(await failure("7:7"), /nothing at that link any more/);
   assert.match(await failure("5:1"), /"Empty" has no screens/);
   const monthly = { status: 429, headers: { "retry-after": "864000", "x-figma-rate-limit-type": "low" } };
@@ -136,8 +144,7 @@ test("sources: one PRD at most, images and links beside it, nothing else", async
 async function designed(options) {
   const project = setup(options);
   rmSync(join(featureDir(project.root, "demo"), "prd.md"));
-  const { title, screens, outline } = await withFigma(() => readFigma(link("1:2")));
-  saveDesign(project.root, project.state, { title, outline, screens: screens.map((s) => ({ name: s.name, ext: ".png", data: s.png })) });
+  saveDesign(project.root, project.state, await withFigma(() => readFigma(link("1:2"))));
   return project;
 }
 
