@@ -96,6 +96,7 @@ function setup(reuseSessions = true) {
     root, conventions: "conventions.md", mcpServers: {}, cache: { reuseSessions },
     model: "test:fake", pricing: { "test:fake": PRICE, "test:other": PRICE },
     repo: { path: root, baseBranch: "main" },
+    build: { sandbox: "auto", network: true, passEnv: [] },
     budgets: { maxTurnsPerStage: 40, maxBuildTurns: 120, maxReviewRounds: 3, maxCostUsd: 15 },
   };
   const state = createFeature(root, "demo", { repoPath: root, baseRef: "main", nonInteractive: true });

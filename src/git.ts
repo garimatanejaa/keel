@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { DEFAULT_POLICY, launchFor, scrubbedEnv, type ShellPolicy } from "./sandbox.js";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -43,10 +44,20 @@ export interface CheckResult {
   output: string;
 }
 
-/** Run the repo's own test/lint command. Output is trimmed to what a reviewer can read. */
-export function runCheck(cwd: string, command: string | undefined): CheckResult | null {
+/**
+ * Run the repo's own test/lint command. The builder may have changed what that command runs, so it
+ * gets the same treatment as the builder's own commands: no credentials, and the sandbox if there is one.
+ * Output is trimmed to what a reviewer can read.
+ */
+export function runCheck(cwd: string, command: string | undefined, policy: ShellPolicy = DEFAULT_POLICY): CheckResult | null {
   if (!command) return null;
-  const res = spawnSync(command, { cwd, shell: true, encoding: "utf8", timeout: 15 * 60_000 });
+  let launch;
+  try {
+    launch = launchFor(cwd, command, policy);
+  } catch (e) {
+    return { command, ok: false, output: e instanceof Error ? e.message : String(e) };
+  }
+  const res = spawnSync(launch.file, launch.args, { cwd, env: scrubbedEnv(process.env, policy.passEnv), encoding: "utf8", timeout: 15 * 60_000, maxBuffer: 64 * 1024 * 1024 });
   const output = `${res.stdout ?? ""}${res.stderr ?? ""}`;
   return { command, ok: res.status === 0, output: output.length > 6000 ? `…${output.slice(-6000)}` : output };
 }
