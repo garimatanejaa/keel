@@ -27,6 +27,7 @@
 - `keel.config.json` takes comments and `${VAR}`, rejects misspelt settings, and gains `repo.setupCommand`, `build.*` and per-server `keel.tools`.
 - `keel init` works out setup, test and lint commands and the default branch.
 - `keel build` exits with 2 when it stops before the work is done.
+- When a model request fails and is tried again, Keel says so, instead of going quiet for up to a minute.
 
 ## 0.3.1
 
