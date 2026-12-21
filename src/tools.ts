@@ -1,9 +1,11 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 import { c, log } from "./log.js";
+import { DEFAULT_POLICY, launchFor, scrubbedEnv, type ShellPolicy } from "./sandbox.js";
 
 /**
  * Keel's own tools. Every stage gets Read, Grep and Glob; the builder also gets Edit, Write and Bash.
@@ -16,17 +18,143 @@ export type Access = "read" | "build";
 export const READ_TOOLS = ["Read", "Grep", "Glob"] as const;
 export const BUILD_TOOLS = [...READ_TOOLS, "Edit", "Write", "Bash"] as const;
 
-/** Commands an agent must never run. Keel itself pushes and opens PRs, after you say so. */
-const FORBIDDEN_COMMANDS: Array<[RegExp, string]> = [
-  [/\bgit\s+push\b/, "Agents never push. Keel pushes the branch when you run `keel pr`."],
-  [/\bgit\s+(merge|rebase|cherry-pick)\b/, "Agents don't rewrite or merge history."],
-  [/\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--?\s|branch\s+-D|remote|worktree)\b/, "Destructive git commands are blocked."],
-  [/\bgit\s+commit\b/, "Keel commits once the reviewer passes. Leave changes uncommitted."],
-  [/\bgh\s+(pr|release|repo)\b/, "Only Keel talks to GitHub."],
-  [/\brm\s+-[a-z]*r[a-z]*f?\s+(\/|~|\$HOME|\.\.)/, "Recursive deletes outside the worktree are blocked."],
-  [/\b(sudo|ssh|scp)\b/, "Not allowed inside a Keel build."],
-];
+/**
+ * The builder's shell commands are checked here first. This is a guardrail that explains itself to the
+ * agent, not the security boundary: a shell can always say the same thing another way. The boundary
+ * is in sandbox.ts (no credentials in the environment, and an OS sandbox where there is one).
+ */
+const GIT_BLOCKED: Record<string, string> = {
+  push: "Agents never push. Keel pushes the branch when you run `keel pr`.",
+  commit: "Keel commits once the reviewer passes. Leave changes uncommitted.",
+  merge: "Agents don't rewrite or merge history.",
+  rebase: "Agents don't rewrite or merge history.",
+  "cherry-pick": "Agents don't rewrite or merge history.",
+  am: "Agents don't rewrite or merge history.",
+  "filter-branch": "Agents don't rewrite or merge history.",
+  "filter-repo": "Agents don't rewrite or merge history.",
+  "update-ref": "Agents don't rewrite or merge history.",
+  tag: "Keel handles tags and releases.",
+  remote: "Destructive or remote git commands are blocked.",
+  worktree: "Destructive or remote git commands are blocked.",
+  "send-email": "Destructive or remote git commands are blocked.",
+};
+/** git options that take their value as the next word. */
+const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"]);
+/** Programs that run the rest of the line as another command. */
+const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "nice", "xargs", "builtin", "stdbuf", "timeout", "caffeinate"]);
+const NEVER = new Set(["sudo", "su", "doas", "ssh", "scp", "sftp", "rsync", "eval", "source", "."]);
+const GITHUB_CLIS = new Set(["gh", "hub", "glab"]);
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish"]);
 
+/** The command with quotes and escapes removed, so `gi""t push` and `g\it push` read as `git push`. */
+const normalise = (cmd: string) => cmd.replace(/\\\n/g, " ").replace(/['"\\]/g, "");
+
+/** Simple commands: split on ; & | && || newlines, ( ), $( and backticks, so nested commands are checked too. */
+function simpleCommands(norm: string): string[][] {
+  return norm
+    .split(/&&|\|\||\$\(|[;&|\n()`{}]/)
+    .map((s) => s.trim().split(/\s+/).filter(Boolean))
+    .filter((w) => w.length > 0);
+}
+
+/** Drop leading VAR=value words and wrappers like `env`, `timeout 60` or `nohup`, leaving the real program. */
+function program(words: string[]): string[] {
+  let i = 0;
+  let afterWrapper = false;
+  while (i < words.length) {
+    const w = words[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || WRAPPERS.has(w)) {
+      afterWrapper = afterWrapper || WRAPPERS.has(w);
+      i++;
+    } else if (afterWrapper && (w.startsWith("-") || /^\d+(\.\d+)?[smhd]?$/.test(w))) i++;
+    else break;
+  }
+  return words.slice(i);
+}
+
+/** Why a shell command is blocked in a build, or null. `cwd` is the worktree. */
+export function checkCommand(cwd: string, command: string, depth = 0): string | null {
+  if (depth > 4) return "That command nests too deeply for Keel to check. Run it more directly.";
+  let norm = normalise(command);
+  // Command substitutions: check what's inside on its own, and leave a $SUB placeholder where it was,
+  // so `$(which git) push` reads as a program Keel can't name.
+  const inner: string[] = [];
+  for (let prev = ""; prev !== norm; ) {
+    prev = norm;
+    norm = norm.replace(/\$\(([^()]*)\)|`([^`]*)`/g, (_m, a: string | undefined, b: string | undefined) => {
+      inner.push(a ?? b ?? "");
+      return "$SUB";
+    });
+  }
+  for (const sub of inner) {
+    const reason = checkCommand(cwd, sub, depth + 1);
+    if (reason) return reason;
+  }
+  const outside = (p: string) => {
+    const expanded = p.replace(/^~(?=\/|$)/, homedir()).replace(/^\$\{?HOME\}?(?=\/|$)/, homedir());
+    if (/^\$/.test(expanded)) return true; // a path that only a variable knows: assume the worst
+    return !inside(cwd, resolve(cwd, expanded));
+  };
+
+  // Redirections that write outside the worktree.
+  for (const m of norm.matchAll(/(?:^|[^<0-9&])\d?>>?\|?\s*([^\s;&|()<>]+)/g)) {
+    const target = m[1];
+    if (/^&?\d*-?$/.test(target) || /^\/dev\/(null|stdout|stderr|tty|fd\/\d+)$/.test(target)) continue;
+    if (outside(target)) return `Writes must stay inside the worktree (${cwd}).`;
+  }
+
+  for (const words of simpleCommands(norm)) {
+    const [prog, ...args] = program(words);
+    if (!prog) continue;
+    const name = basename(prog);
+    if (prog.startsWith("$")) return "Call programs by name, not through a variable or a command substitution.";
+    if (NEVER.has(name)) return `\`${name}\` isn't allowed inside a Keel build.`;
+    if (GITHUB_CLIS.has(name)) return "Only Keel talks to GitHub.";
+    if (SHELLS.has(name)) {
+      const c = args.findIndex((a) => /^-[a-z]*c[a-z]*$/.test(a));
+      if (c >= 0) {
+        const reason = checkCommand(cwd, args.slice(c + 1).join(" "), depth + 1);
+        if (reason) return reason;
+      }
+    }
+    if (name === "git") {
+      let i = 0;
+      while (i < args.length && args[i].startsWith("-")) {
+        const opt = args[i].split("=")[0];
+        if (opt === "-C" && args[i + 1] && outside(args[i + 1])) return `Stay inside the worktree (${cwd}).`;
+        if ((opt === "--git-dir" || opt === "--work-tree") && (args[i].includes("=") ? outside(args[i].split("=")[1]) : args[i + 1] && outside(args[i + 1]))) {
+          return `Stay inside the worktree (${cwd}).`;
+        }
+        i += GIT_VALUE_OPTIONS.has(args[i]) ? 2 : 1;
+      }
+      const sub = args[i];
+      const rest = args.slice(i + 1);
+      if (sub && GIT_BLOCKED[sub]) return GIT_BLOCKED[sub];
+      if (sub === "reset" && rest.includes("--hard")) return "Destructive git commands are blocked.";
+      if (sub === "clean" && rest.some((a) => /^-[a-z]*f/.test(a) || a === "--force")) return "Destructive git commands are blocked.";
+      if (sub === "branch" && rest.some((a) => /^-[a-zA-Z]*[dDmM]/.test(a) || a === "--delete" || a === "--move")) return "Destructive git commands are blocked.";
+      if ((sub === "checkout" || sub === "restore") && rest.some((a) => a === "--" || a === "." || a === "-f" || a === "--force")) {
+        return "Destructive git commands are blocked.";
+      }
+      if (sub === "config" && rest.some((a) => /credential|url\..*insteadof|core\.(hookspath|sshcommand)/i.test(a))) return "Git config for credentials, remotes and hooks is blocked.";
+      continue;
+    }
+    if (name === "cd" || name === "pushd") {
+      const target = args.find((a) => !a.startsWith("-"));
+      if (target === undefined) return `Stay inside the worktree (${cwd}).`;
+      if (outside(target)) return `Stay inside the worktree (${cwd}).`;
+      continue;
+    }
+    if (["rm", "rmdir", "mv", "cp", "ln", "chmod", "chown", "truncate", "shred", "dd", "tee", "touch", "mkdir"].includes(name)) {
+      for (const a of args) {
+        if (a.startsWith("-")) continue;
+        const path = name === "dd" ? (a.startsWith("of=") ? a.slice(3) : null) : a;
+        if (path && outside(path)) return `Changes must stay inside the worktree (${cwd}).`;
+      }
+    }
+  }
+  return null;
+}
 const EDITING = ["Edit", "Write"];
 const PATH_TOOLS = ["Read", "Grep", "Glob", "Edit", "Write"];
 
@@ -64,8 +192,8 @@ export function checkToolUse(cwd: string, access: Access, protectedPaths: string
   return (toolName: string, input: Record<string, unknown>): string | null => {
     if (access === "read" && [...EDITING, "Bash"].includes(toolName)) return "This stage is read-only.";
     if (toolName === "Bash") {
-      const cmd = String(input.command ?? "");
-      for (const [pattern, reason] of FORBIDDEN_COMMANDS) if (pattern.test(cmd)) return reason;
+      const reason = checkCommand(cwd, String(input.command ?? ""));
+      if (reason) return reason;
     }
     if (PATH_TOOLS.includes(toolName)) {
       const target = String(input.file_path ?? input.path ?? ".");
@@ -151,9 +279,15 @@ function isText(buf: Buffer) {
   return !buf.subarray(0, 8000).includes(0);
 }
 
-function runCommand(cwd: string, command: string, timeoutMs: number): Promise<string> {
+export function runCommand(cwd: string, command: string, timeoutMs: number, policy: ShellPolicy = DEFAULT_POLICY): Promise<string> {
   return new Promise((done) => {
-    const child = spawn("bash", ["-c", command], { cwd, env: process.env, detached: process.platform !== "win32" });
+    let launch;
+    try {
+      launch = launchFor(cwd, command, policy);
+    } catch (e) {
+      return done(`Could not run the command: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    const child = spawn(launch.file, launch.args, { cwd, env: scrubbedEnv(process.env, policy.passEnv), detached: process.platform !== "win32" });
     let out = "";
     const take = (d: Buffer) => {
       out += d.toString();
@@ -187,7 +321,7 @@ function runCommand(cwd: string, command: string, timeoutMs: number): Promise<st
 // ─── The tools ───────────────────────────────────────────────────────────────
 
 /** The tools a stage gets. Each one checks Keel's rules before it does anything. */
-export function localTools(cwd: string, access: Access, protectedPaths: string[] = []): ToolSet {
+export function localTools(cwd: string, access: Access, protectedPaths: string[] = [], policy: ShellPolicy = DEFAULT_POLICY): ToolSet {
   const check = checkToolUse(cwd, access, protectedPaths);
   const guarded = <I extends Record<string, unknown>>(name: string, run: (input: I) => string | Promise<string>) => async (input: I) => {
     const reason = check(name, input);
@@ -362,7 +496,7 @@ export function localTools(cwd: string, access: Access, protectedPaths: string[]
         command: z.string(),
         timeout_ms: z.number().int().min(1000).max(600_000).optional().describe("Default 120000 (2 minutes)"),
       }),
-      execute: guarded("Bash", ({ command, timeout_ms }: { command: string; timeout_ms?: number }) => runCommand(cwd, command, timeout_ms ?? 120_000)),
+      execute: guarded("Bash", ({ command, timeout_ms }: { command: string; timeout_ms?: number }) => runCommand(cwd, command, timeout_ms ?? 120_000, policy)),
     }),
   };
 }

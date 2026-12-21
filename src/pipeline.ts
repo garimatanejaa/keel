@@ -6,6 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { extractJson, runStage, stripJson, type StageResult } from "./agent.js";
 import { mcpHints, type KeelConfig, type StageName } from "./config.js";
 import { ensureWorktree, git, runCheck, stagedDiff, type CheckResult } from "./git.js";
+import { launchFor, sandboxAvailable } from "./sandbox.js";
 import { DesignFiles, ImpactMap, mergeDesignFiles } from "./impact.js";
 import { c, log } from "./log.js";
 import { context, prompt } from "./prompts.js";
@@ -335,6 +336,11 @@ export async function runBuild(config: KeelConfig, state: FeatureState, root: st
   Object.assign(state, { branch, worktree });
   saveState(root, state);
   log.stage("build", `${branch} → ${worktree}`);
+  const sandbox = config.build.sandbox === "off" ? null : sandboxAvailable();
+  if (sandbox) log.step(`commands run in ${sandbox}: writes only inside the worktree, no credentials in the environment`);
+  else if (config.build.sandbox === "required") throw new Error(launchErrorFor());
+  else if (config.build.sandbox === "off") log.warn("build.sandbox is off: the builder's commands run unwrapped (still without credentials).");
+  else log.warn("No OS sandbox here, so the builder's commands run unwrapped (still without credentials). On Linux, install bubblewrap; see Security model in the README.");
 
   const plan = {
     spec: readArtifact(root, state.slug, "spec.md"),
@@ -381,7 +387,7 @@ export async function runBuild(config: KeelConfig, state: FeatureState, root: st
       logRun(built);
       if (!built.ok) log.warn(`Builder stopped early (${built.error}). Reviewing what it has so far.`);
 
-      const checks = [runCheck(worktree, config.repo.lintCommand), runCheck(worktree, config.repo.testCommand)];
+      const checks = [runCheck(worktree, config.repo.lintCommand, config.build), runCheck(worktree, config.repo.testCommand, config.build)];
       const checksPassed = checks.every((r) => r === null || r.ok);
       lastChecks = formatChecks(checks);
       log.step(`checks: ${checksPassed ? c.green("passed") : c.red("failed")}`);
@@ -453,4 +459,14 @@ export function openPr(root: string, state: FeatureState) {
   state.prUrl = url;
   advance(root, state, "pr-open");
   log.ok(`PR opened: ${url}`);
+}
+
+/** The error launchFor gives when a sandbox is required but missing, raised before any model is paid for. */
+function launchErrorFor(): string {
+  try {
+    launchFor(process.cwd(), "true", { sandbox: "required", network: true, passEnv: [] });
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+  return "build.sandbox is \"required\" but no sandbox is available.";
 }

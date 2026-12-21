@@ -20,6 +20,9 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      - name: Install bubblewrap (so the sandbox tests run on Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
       - run: npm ci
       - run: npm test # builds, then runs the unit and CLI tests (no model calls)
       - run: node dist/cli.js --version

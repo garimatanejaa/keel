@@ -2,13 +2,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkToolUse, extractJson, stripJson } from "../dist/agent.js";
 import { mcpToolName } from "../dist/mcp.js";
 import { BUILTIN_PRICES, DEFAULT_MODEL, parseModel, priceFor, resolveModel } from "../dist/models.js";
-import { globToRegExp, localTools } from "../dist/tools.js";
+import { globToRegExp, localTools, runCommand } from "../dist/tools.js";
+import { launchFor, sandboxAvailable, scrubbedEnv, seatbeltProfile } from "../dist/sandbox.js";
 import { ADDED_BY_DESIGN, ImpactMap, mergeDesignFiles, predictedFiles } from "../dist/impact.js";
 import { newer } from "../dist/update.js";
 import { add, cacheHitRate, fromTokens, ZERO } from "../dist/usage.js";
@@ -254,4 +255,96 @@ test("design files: extras join the impact map, nothing is removed, duplicates a
   assert.deepEqual(extra, [{ file: "src/games/shared.js", kind: "modify", reason: "generalise createPaddle", evidence: "design.md" }]);
   // Nothing new: the map comes back unchanged.
   assert.equal(mergeDesignFiles(map, [{ file: "src/keys.js", kind: "modify", reason: "" }]).map, map);
+});
+
+test("guard: the usual ways around a string check are caught too", () => {
+  const check = checkToolUse("/repo/wt", "build");
+  const denied = [
+    "git -C . push origin x",
+    "g=git; $g push",
+    "$(which git) push",
+    "gi''t push",
+    'g\\it push',
+    "git -c user.name=x commit -m a",
+    "git --no-pager -c x=y push",
+    "env FOO=1 git push",
+    "timeout 60 git push",
+    "bash -c 'git push'",
+    'python3 -c "import os; os.system(\'git push\')"',
+    "gh api repos/x/y/pulls -X POST",
+    "gh pr create",
+    "cd .. && rm -rf wt",
+    "cd",
+    "cd /tmp && ls",
+    "rm -rf ../other",
+    "rm -rf ~",
+    "rm -rf $HOME/x",
+    "echo x > ../outside.txt",
+    "echo x >> /etc/hosts",
+    "cp -r ~/.ssh .",
+    "git branch -D main",
+    "git checkout -- .",
+    "git config credential.helper store",
+    "eval 'git push'",
+    "sudo ls",
+  ];
+  for (const cmd of denied) assert.equal(allowed(check, "Bash", { command: cmd }), "deny", cmd);
+
+  const fine = [
+    "npm test",
+    "npm run lint -- --fix",
+    "FOO=1 npm test",
+    "timeout 60 npm test",
+    "git status && git diff --stat HEAD",
+    "git log --oneline -5",
+    "git -C src status",
+    "git diff -- src/push.ts",
+    "cd src && ls",
+    "rm -rf dist node_modules/.cache",
+    "echo hi > out.txt 2>&1",
+    "npx tsc --noEmit 2>/dev/null",
+    "ls | grep test",
+    "node -e 'const f = () => 1; console.log(f())'",
+    "mkdir -p src/new && touch src/new/a.ts",
+  ];
+  for (const cmd of fine) assert.equal(allowed(check, "Bash", { command: cmd }), "allow", cmd);
+});
+
+test("sandbox: builder commands never see API keys or tokens, and can't be asked for a password", () => {
+  const env = scrubbedEnv({
+    PATH: "/bin", HOME: "/home/x", NODE_ENV: "test",
+    ANTHROPIC_API_KEY: "a", OPENAI_API_KEY: "b", GOOGLE_GENERATIVE_AI_API_KEY: "c", GEMINI_API_KEY: "d",
+    GH_TOKEN: "e", GITHUB_TOKEN: "f", NPM_TOKEN: "g", AWS_SECRET_ACCESS_KEY: "h", SSH_AUTH_SOCK: "/tmp/s",
+    MY_REGISTRY_TOKEN: "i",
+  }, ["MY_REGISTRY_TOKEN"]);
+  assert.deepEqual(
+    Object.keys(env).filter((k) => !/^(GIT_|GCM_|GH_PROMPT|SSH_ASKPASS)/.test(k)).sort(),
+    ["HOME", "MY_REGISTRY_TOKEN", "NODE_ENV", "PATH"],
+  );
+  assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+});
+
+test("sandbox: macOS profile denies writes except the allowed folders; Linux uses bubblewrap when installed", () => {
+  const profile = seatbeltProfile(["/w/wt", "/tmp"], false);
+  assert.match(profile, /\(deny file-write\*\)/);
+  assert.match(profile, /\(subpath "\/w\/wt"\)/);
+  assert.match(profile, /\(deny network\*\)/);
+  assert.doesNotMatch(seatbeltProfile(["/w"], true), /deny network/);
+  assert.equal(launchFor("/w", "ls", { sandbox: "off", network: true, passEnv: [] }).sandbox, null);
+  const linux = launchFor("/w", "ls", { sandbox: "auto", network: false, passEnv: [] }, "linux");
+  if (linux.sandbox === "bubblewrap") assert.ok(linux.args.includes("--unshare-net"));
+  else assert.deepEqual([linux.file, ...linux.args], ["bash", "-c", "ls"]);
+  assert.throws(() => launchFor("/w", "ls", { sandbox: "required", network: true, passEnv: [] }, "win32"), /required/);
+});
+
+test("sandbox: when the OS has one, a build command can't write outside its worktree", { skip: !sandboxAvailable() && "no OS sandbox on this machine" }, async () => {
+  const dir = checkout();
+  const outsideDir = mkdtempSync(join(homedir(), ".keel-sandbox-test-"));
+  try {
+    const out = await runCommand(dir, `echo ok > inside.txt && echo bad > ${JSON.stringify(join(outsideDir, "x.txt"))}`, 20_000);
+    assert.equal(readFileSync(join(dir, "inside.txt"), "utf8").trim(), "ok");
+    assert.ok(!existsSync(join(outsideDir, "x.txt")), out);
+  } finally {
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
 });

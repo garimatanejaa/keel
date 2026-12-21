@@ -60,6 +60,16 @@ const Config = z.object({
       reuseSessions: z.boolean().default(true),
     })
     .prefault({}),
+  // How the builder's shell commands and the lint/test checks run. See "Security model" in the README.
+  build: z
+    .object({
+      // "auto": sandbox-exec on macOS, bubblewrap on Linux when installed; plain otherwise, with a warning.
+      sandbox: z.enum(["auto", "required", "off"]).default("auto"),
+      network: z.boolean().default(true),
+      // Secret-looking environment variables to pass through anyway (e.g. a private registry token).
+      passEnv: z.array(z.string()).default([]),
+    })
+    .prefault({}),
   budgets: z
     .object({
       maxTurnsPerStage: z.number().int().positive().default(40),

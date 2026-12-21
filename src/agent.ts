@@ -144,7 +144,7 @@ async function runOnce(run: StageRun): Promise<StageResult> {
   }
 
   const mcp = await connectMcp(mcpServersFor(run.config, run.stage, { noMcp: run.noMcp }), run.cwd);
-  const tools = logged({ ...mcp.tools, ...localTools(run.cwd, run.access, run.protectedPaths) });
+  const tools = logged({ ...mcp.tools, ...localTools(run.cwd, run.access, run.protectedPaths, run.config.build) });
   const maxTurns = run.maxTurns ?? run.config.budgets.maxTurnsPerStage;
   const messages: ModelMessage[] = [...history, { role: "user", content: run.prompt }];
 
