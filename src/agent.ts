@@ -3,9 +3,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isStepCount, ToolLoopAgent, type ModelMessage, type ToolSet } from "ai";
 import { mcpServersFor, modelFor, type KeelConfig, type StageName } from "./config.js";
-import { c, log } from "./log.js";
+import { log } from "./log.js";
 import { connectMcp } from "./mcp.js";
-import { cacheOptions, priceFor, resolveModel } from "./models.js";
+import { cacheOptions, maxOutputTokens, priceFor, resolveModel } from "./models.js";
+import type { ShellPolicy } from "./sandbox.js";
 import { localTools, type Access } from "./tools.js";
 import { add, fromTokens, ZERO, type Usage } from "./usage.js";
 
@@ -16,9 +17,6 @@ import { add, fromTokens, ZERO, type Usage } from "./usage.js";
  *   read   — planning stages and the reviewer: look, never touch
  *   build  — the builder: may edit files and run commands inside its worktree only
  */
-export type { Access } from "./tools.js";
-export { checkToolUse } from "./tools.js";
-
 export interface StageRun {
   stage: StageName;
   config: KeelConfig;
@@ -27,7 +25,11 @@ export interface StageRun {
   cwd: string;
   access: Access;
   maxTurns?: number;
+  /** What this run may still spend. It stops after the request that reaches it. */
+  maxCostUsd?: number;
   noMcp?: boolean;
+  /** How the builder's commands run, when it isn't exactly config.build. */
+  shell?: ShellPolicy;
   /** Absolute paths no tool may edit, whatever the stage (e.g. the PRD). */
   protectedPaths?: string[];
   /**
@@ -36,8 +38,6 @@ export interface StageRun {
    */
   resume?: string;
   fork?: boolean;
-  /** Totals Keel already counted for the session being resumed: the start of its running totals. */
-  baseline?: Usage;
   /** The prompt to use if the session can't be resumed and Keel starts a fresh one instead. */
   freshPrompt?: string;
 }
@@ -45,17 +45,17 @@ export interface StageRun {
 export interface StageResult {
   ok: boolean;
   text: string;
-  /** What this run added: cost and tokens. Equal to usage.costUsd. */
-  costUsd: number;
+  /** What this run's own requests used. A resumed session isn't charged again for its past. */
   usage: Usage;
-  /** The session's running totals after this run (the baseline for the next resume). */
-  totals: Usage;
+  /** Set whenever at least one request went through, so even a run that failed halfway can be continued. */
   sessionId?: string;
   /** True when an earlier session was continued or forked. */
   resumed: boolean;
   turns: number;
   /** The model the stage ran on, "<provider>:<model>". */
   model: string;
+  /** Why it ended early: a limit of Keel's, or an error. */
+  stopped?: "turns" | "budget" | "error";
   error?: string;
 }
 
@@ -117,14 +117,24 @@ export async function runStage(run: StageRun): Promise<StageResult> {
   } catch (e) {
     log.warn(`Couldn't continue the earlier session (${e instanceof Error ? e.message : String(e)}); starting a fresh one.`);
   }
-  return runOnce({ ...run, resume: undefined, fork: undefined, baseline: undefined, prompt: run.freshPrompt ?? run.prompt });
+  return runOnce({ ...run, resume: undefined, fork: undefined, prompt: run.freshPrompt ?? run.prompt });
 }
+
+/** The AI SDK's own warnings (a setting a model doesn't support), once each and in Keel's log. */
+const warned = new Set<string>();
+globalThis.AI_SDK_LOG_WARNINGS = ({ warnings, model }) => {
+  for (const w of warnings) {
+    const text = `${model}: ${"message" in w && w.message ? w.message : `"${"feature" in w ? w.feature : w.type}" ${("details" in w && w.details) || "isn't supported"}`}`;
+    if (!warned.has(text)) log.warn(text);
+    warned.add(text);
+  }
+};
 
 const warnedNoPrice = new Set<string>();
 
 async function runOnce(run: StageRun): Promise<StageResult> {
   const resolved = resolveModel(modelFor(run.config));
-  const root = run.config.root;
+  const { root } = run.config;
 
   let history: ModelMessage[] = [];
   if (run.resume) {
@@ -144,21 +154,25 @@ async function runOnce(run: StageRun): Promise<StageResult> {
   }
 
   const mcp = await connectMcp(mcpServersFor(run.config, run.stage, { noMcp: run.noMcp }), run.cwd);
-  const tools = logged({ ...mcp.tools, ...localTools(run.cwd, run.access, run.protectedPaths, run.config.build) });
+  const tools = logged({ ...mcp.tools, ...localTools(run.cwd, run.access, run.protectedPaths, run.shell ?? run.config.build) });
   const maxTurns = run.maxTurns ?? run.config.budgets.maxTurnsPerStage;
   const messages: ModelMessage[] = [...history, { role: "user", content: run.prompt }];
 
+  const said: ModelMessage[] = [];
   let usage: Usage = ZERO;
   let turns = 0;
   let text = "";
+  let stopped: StageResult["stopped"];
   let error: string | undefined;
-  let sessionId: string | undefined;
+  const overBudget = () => run.maxCostUsd !== undefined && usage.costUsd >= run.maxCostUsd;
 
   const agent = new ToolLoopAgent({
     model: resolved.model,
     instructions: run.system,
     tools,
-    stopWhen: isStepCount(maxTurns),
+    stopWhen: [isStepCount(maxTurns), overBudget],
+    maxRetries: 5, // rate limits are normal in a long run: wait them out instead of losing the stage
+    maxOutputTokens: maxOutputTokens(resolved.provider),
     providerOptions: cacheOptions(resolved.provider),
   });
 
@@ -168,39 +182,26 @@ async function runOnce(run: StageRun): Promise<StageResult> {
       onStepEnd: (step) => {
         turns++;
         usage = add(usage, fromTokens(step.usage, price));
+        said.push(...step.response.messages);
       },
     });
     text = result.text;
-    if (result.finishReason === "tool-calls") error = "error_max_turns";
-    else if (result.finishReason === "length") error = "error_max_tokens";
-    else if (!["stop", "other"].includes(result.finishReason)) error = `finish_${result.finishReason}`;
-    // A fork gets its own id so the session it came from stays as it was, for a rerun of that stage.
-    sessionId = run.resume && !run.fork ? run.resume : randomUUID();
-    saveSession(root, { id: sessionId, model: resolved.id, messages: [...messages, ...result.responseMessages] });
+    if (result.finishReason === "tool-calls") {
+      stopped = overBudget() ? "budget" : "turns";
+      error = stopped === "budget" ? "the cost budget ran out" : `it used all ${maxTurns} turns`;
+    } else if (result.finishReason === "length") {
+      [stopped, error] = ["error", "the answer was cut off at the model's output limit"];
+    } else if (!["stop", "other"].includes(result.finishReason)) {
+      [stopped, error] = ["error", `the model ended with "${result.finishReason}"`];
+    }
   } catch (e) {
-    error = e instanceof Error ? e.message : String(e);
-    log.warn(c.dim(`${resolved.id}: ${error}`));
+    [stopped, error] = ["error", e instanceof Error ? e.message : String(e)];
   } finally {
     await mcp.close();
   }
 
-  const totals = add(run.resume ? (run.baseline ?? ZERO) : ZERO, usage);
-  return { ok: !error && text.length > 0, text, costUsd: usage.costUsd, usage, totals, sessionId, resumed: Boolean(run.resume), turns, model: resolved.id, error };
-}
-
-/** Pull the last ```json fenced block out of an agent's answer. */
-export function extractJson<T = unknown>(text: string): T {
-  const blocks = [...text.matchAll(/```json\s*([\s\S]*?)```/g)];
-  const raw = blocks.length ? blocks[blocks.length - 1][1] : text;
-  try {
-    return JSON.parse(raw.trim()) as T;
-  } catch {
-    throw new Error("The agent's answer did not contain valid JSON where Keel expected it.");
-  }
-}
-
-/** Everything before the last ```json block: the human-readable part. */
-export function stripJson(text: string): string {
-  const idx = text.lastIndexOf("```json");
-  return (idx >= 0 ? text.slice(0, idx) : text).trim();
+  // A fork gets its own id so the session it came from stays as it was, for a rerun of that stage.
+  const sessionId = turns > 0 ? (run.resume && !run.fork ? run.resume : randomUUID()) : undefined;
+  if (sessionId) saveSession(root, { id: sessionId, model: resolved.id, messages: [...messages, ...said] });
+  return { ok: !stopped && text.length > 0, text, usage, sessionId, resumed: Boolean(run.resume), turns, model: resolved.id, stopped, error };
 }
