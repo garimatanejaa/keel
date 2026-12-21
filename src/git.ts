@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { execute, tailOf } from "./exec.js";
+import { excerpt, execute } from "./exec.js";
 import { inside } from "./paths.js";
 import { DEFAULT_POLICY, type ShellPolicy } from "./sandbox.js";
 
@@ -77,6 +77,11 @@ export function ensureWorktree(repo: string, path: string, branch: string | null
   return true;
 }
 
+/** Move a worktree to where `ref` is now, if it's still exactly at `from` with no changes. Otherwise it has work of its own, and stays. */
+export function moveUnstarted(worktree: string, from: string, ref: string) {
+  if (commitOf(worktree, "HEAD") === from && !hasChanges(worktree)) git(worktree, ["reset", "--hard", "--quiet", commitOf(worktree, ref)]);
+}
+
 /**
  * Check a worktree still belongs to `repo` before running git in it. Its `.git` is a one-line file
  * inside the folder the builder works in; pointed elsewhere, it would hand Keel's git someone else's config.
@@ -133,5 +138,5 @@ const CHECK_TIMEOUT_MIN = 15;
 export async function runCheck(cwd: string, command: string | undefined, policy: ShellPolicy = DEFAULT_POLICY): Promise<CheckResult | null> {
   if (!command) return null;
   const { code, timedOut, output } = await execute(cwd, command, CHECK_TIMEOUT_MIN * 60_000, policy);
-  return { command, ok: code === 0, output: `${timedOut ? `Timed out after ${CHECK_TIMEOUT_MIN} minutes.\n` : ""}${tailOf(output, 6000)}` };
+  return { command, ok: code === 0, output: `${timedOut ? `Timed out after ${CHECK_TIMEOUT_MIN} minutes.\n` : ""}${excerpt(output, 6000)}` };
 }

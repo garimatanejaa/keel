@@ -61,6 +61,28 @@ export function tailOf(text: string, max: number) {
   return text.length > max ? `…(${text.length - max} earlier characters cut)\n${text.slice(-max)}` : text;
 }
 
+/** How test runners and compilers mark a failure: TAP, node, jest, vitest, go, pytest, cargo, tsc… */
+const FAILURE = /^\s*(not ok \d|✖|✗|×|●|--- FAIL|FAIL(ED)?\b|panicked at|E {3}|error(\[|:| TS)|\S+: error\b)|^\S.*(\bpanicked at\b|\.{3} FAILED$)/;
+
+/**
+ * Long check output cut to what explains a failure: the first failures, wherever they are, then the
+ * end with its totals. The end alone often holds nothing but passing tests.
+ */
+export function excerpt(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const lines = text.split("\n");
+  const found: string[] = [];
+  let size = 0;
+  for (let i = 0; i < lines.length && size < max / 2; i++) {
+    if (!FAILURE.test(lines[i])) continue;
+    const block = lines.slice(i, i + 15).join("\n").slice(0, max / 2 - size);
+    found.push(block);
+    size += block.length;
+    i += 14;
+  }
+  return found.length ? `Failures:\n${found.join("\n…\n")}\n\nEnd of the output:\n${tailOf(text, max - size)}` : tailOf(text, max);
+}
+
 export async function runCommand(cwd: string, command: string, timeoutMs: number, policy: ShellPolicy = DEFAULT_POLICY): Promise<string> {
   const { code, timedOut, output } = await execute(cwd, command, timeoutMs, policy);
   const head = timedOut ? `Timed out after ${Math.round(timeoutMs / 1000)}s.` : code === null ? "" : `Exit code ${code}.\n`;

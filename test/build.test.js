@@ -72,6 +72,20 @@ test("checks that already fail stop the build before a model is paid; --skip-bas
   assert.equal(loadState(other.root, "demo").phase, "built");
 });
 
+test("a fix on the base branch reaches a build that stopped at the checks", async () => {
+  const { root, run, git } = approved({ repo: { testCommand: "test -f fixed.txt" } });
+  const fake = builder({ reviews: [review("pass")] });
+  await withModel(fake, async () => {
+    await assert.rejects(runBuild(run), /already fails on main, before any change[\s\S]*Fix it on main/);
+    writeFileSync(join(root, "fixed.txt"), "yes\n");
+    git("add", "-A");
+    git("commit", "-q", "--amend", "-m", "init, with the tests fixed"); // even when history was rewritten, as `git pull --rebase` does
+    await runBuild(run);
+  });
+  assert.equal(loadState(root, "demo").phase, "built");
+  assert.doesNotMatch(prompts(fake, "Review")[0].prompt, /diff --git a\/fixed/, "the fix isn't part of this feature's diff");
+});
+
 test("out of rounds: fixing by hand and building again gets a review, not another builder round", async () => {
   const { root, run, worktree, git } = approved({ budgets: { maxReviewRounds: 1 } });
   const fake = builder({ reviews: [review("changes", [issue("major", "off by one")]), review("pass")] });
