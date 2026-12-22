@@ -140,6 +140,8 @@ Note: the Pong numbers above are from Keel 0.2, before session reuse.
 }
 ```
 
+`testCommand` and `lintCommand` run in your shell, on code the builder has just written. The first `keel build` in a repo shows them and asks, and it asks again if they change. Without a terminal (for example `/keel:build`), run `keel allow-checks` yourself first. In CI set `KEEL_ALLOW_CHECKS=1`. This approves the command line, not what it calls: the builder can still change your test scripts, and there is no sandbox.
+
 With no MCP at all, stages fall back to Read, Grep and Glob on the local checkout.
 
 ## What each stage can do

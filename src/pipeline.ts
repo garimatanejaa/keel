@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { extractJson, runStage, stripJson, type StageResult } from "./agent.js";
+import { ensureChecksApproved } from "./checks.js";
 import { mcpHints, type KeelConfig, type StageName } from "./config.js";
 import { ensureWorktree, git, runCheck, stagedDiff, type CheckResult } from "./git.js";
 import { DesignFiles, ImpactMap, mergeDesignFiles } from "./impact.js";
@@ -329,6 +330,7 @@ export async function runBuild(config: KeelConfig, state: FeatureState, root: st
     return;
   }
 
+  await ensureChecksApproved(config); // before any money is spent or code is written
   const branch = state.branch ?? `keel/${state.slug}`;
   const worktree = state.worktree ?? join(root, ".keel", "worktrees", state.slug);
   ensureWorktree(config.repo.path, worktree, branch, state.baseRef);

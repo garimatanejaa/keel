@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { Command } from "commander";
+import { approveChecks } from "./checks.js";
 import { loadConfig } from "./config.js";
 import { init } from "./init.js";
 import { c, log, setLogFile } from "./log.js";
@@ -78,6 +79,13 @@ program
   .action((gate: string, name?: string) => {
     if (gate !== "plan") throw new Error(`Unknown gate "${gate}". v0 has one gate: plan.`);
     approvePlan(root, feature(name));
+  });
+
+program
+  .command("allow-checks")
+  .description("say yes to running this repo's test and lint commands (needs a terminal)")
+  .action(async () => {
+    await approveChecks(loadConfig(root));
   });
 
 program

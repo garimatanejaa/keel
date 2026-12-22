@@ -1,5 +1,6 @@
 import { copyFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { ensureChecksApproved } from "./checks.js";
 import type { KeelConfig } from "./config.js";
 import { changedFiles, ensureWorktree, git } from "./git.js";
 import { ImpactMap, normalize, predictedFiles } from "./impact.js";
@@ -54,6 +55,7 @@ const area = (f: string) => (f.includes("/") ? f.split("/")[0] : ".");
 const pct = (n: number) => `${Math.round(n * 100)}%`;
 
 export async function runReplay(config: KeelConfig, root: string, opts: ReplayOptions) {
+  if (opts.build) await ensureChecksApproved(config); // fail now, not after paying for the plan
   const slug = opts.name ?? `replay-${slugify(basename(opts.prd))}`;
   const before = git(config.repo.path, ["rev-parse", opts.before]);
   const baseWorktree = join(root, ".keel", "worktrees", `${slug}-base`);
